@@ -1,4 +1,4 @@
-"""BinanceWin V5.4 - public futures market research alerts; never places orders."""
+"""BinanceWin V5.5 - public futures market research alerts; never places orders."""
 import os
 import time
 import json
@@ -9,6 +9,8 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import shutil
+from collections import Counter
+from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KEY
 
 import requests
 import numpy as np
@@ -16,7 +18,7 @@ import pandas as pd
 
 LOG = logging.getLogger('binancewin')
 HTTP = requests.Session()
-HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.4'})
+HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.5'})
 DB = Path(os.getenv('DB_PATH', str(Path(__file__).with_name('scanner.sqlite3'))))
 TIMEOUT = float(os.getenv('HTTP_TIMEOUT', '12'))
 TOP_N = max(1, min(100, int(os.getenv('TOP_N', '30'))))
@@ -24,6 +26,10 @@ RETRIES = max(0, min(5, int(os.getenv('API_RETRIES', '2'))))
 OKX = 'https://www.okx.com'
 BINGX = 'https://open-api.bingx.com'
 SCAN_OFFSET = 35
+CANDIDATE_DIGEST_ENABLED = os.getenv('CANDIDATE_DIGEST_ENABLED', '1') == '1'
+CANDIDATE_DIGEST_MAX = max(1,min(3,int(os.getenv('CANDIDATE_DIGEST_MAX','3'))))
+CANDIDATE_DIGEST_COOLDOWN_MIN = max(60,min(1440,int(os.getenv('CANDIDATE_DIGEST_COOLDOWN_MIN','120'))))
+CANDIDATE_DIGEST_MAX_AGE = 30*60
 # Optional explicitly configured exchange-listed equity-linked swaps.
 # Exact symbols must be confirmed from live exchange instrument listings.
 EQUITY_SYMBOLS = list(dict.fromkeys(x.strip().upper() for x in os.getenv('EQUITY_SYMBOLS', 'RKLB,TSLA,SNXX,SNDK,SPCX,MU,MUU,NVDA,NVDL').split(',') if x.strip()))
@@ -296,7 +302,7 @@ def atr(df, period=14):
     true_range = pd.concat([(df.high-df.low).abs(), (df.high-prev).abs(), (df.low-prev).abs()], axis=1).max(axis=1)
     return true_range.ewm(alpha=1/period, adjust=False, min_periods=period).mean()
 
-def evaluate(d15, d1h, d4h=None, d5m=None, historical=False):
+def evaluate(d15, d1h, d4h=None, d5m=None, historical=False, diagnostics=None):
     """Closed-candle-only research score. No score is a probability of profit."""
     if d4h is None or d5m is None or min(len(d15),len(d1h),len(d4h),len(d5m)) < 40:
         return None
@@ -321,8 +327,9 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False):
     volatility = float(atr(d15).iloc[-1])
     if not all(np.isfinite(x) for x in (volume,rv,kval,dval,jval,macd1,macd4,ma4,ma5,volatility)) or volatility<=0:
         return None
-    results=[]
+    results=[]; compared=[]
     if in_event_blackout(datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc)):
+        if diagnostics is not None: diagnostics['reasons']={'事件封鎖'}
         return None
     for direction, sign in [('偏多',1),('偏空',-1)]:
         breakout = row.close > past.high.max() if sign==1 else row.close < past.low.min()
@@ -336,6 +343,12 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False):
         checks,room_r,extension = strict_conditions(d15,h,four,five,row,past,direction,volatility,volume,rv,trend4,trend1,trend5)
         # 25 trend + 25 breakout/volume + 20 MACD + 15 RSI + 10 KDJ + 5 liquidity proxy
         score = (15*trend4 + 10*trend5 + 15*breakout + 10*volume_ok + 20*trend1 + 15*rsi_ok + 10*momentum + 5*(base>0))
+        if diagnostics is not None:
+            missing_strict = {name for name,passed in checks.items() if not passed}
+            if not momentum: missing_strict.add('KDJ未同向')
+            if not rsi_ok: missing_strict.add('RSI未同向')
+            if score<SCORE_STRONG: missing_strict.add('基礎評分未達')
+            compared.append((int(score), direction, missing_strict))
         # Strict mode: a high numerical score cannot override mandatory safety filters.
         mandatory=all(checks.values()) and momentum and rsi_ok
         if score>=SCORE_STRONG and mandatory:
@@ -348,13 +361,19 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False):
             continue
         stop_distance=ATR_SL*volatility
         entry=float(row.close); stop=entry-sign*stop_distance
-        if stop<=0 or 100*stop_distance/entry>MAX_STOP_PCT: continue
+        if stop<=0 or 100*stop_distance/entry>MAX_STOP_PCT:
+            if diagnostics is not None: missing_strict.add('停損距離超限')
+            continue
         target=entry+sign*stop_distance*RISK_REWARD
         missing=[name for name,passed in [('4H趨勢',trend4),('1H動能',trend1),('5M確認',trend5),('突破',breakout),('放量',volume_ok),('RSI',rsi_ok),('KDJ',momentum)] if not passed]
         results.append({'direction':direction,'grade':grade,'score':int(score),'missing':missing,'price':entry,
                         'stop':stop,'target':target,'atr':volatility,'volume':volume,'rsi':rv,'k':kval,'d':dval,
                         'j':jval,'macd':macd1,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
-    return max(results,key=lambda r:r['score']) if results else None
+    chosen=max(results,key=lambda r:r['score']) if results else None
+    if diagnostics is not None and compared:
+        best=next(item for item in compared if item[1]==chosen['direction']) if chosen else max(compared,key=lambda x:x[0])
+        diagnostics['reasons']=best[2] or (set() if chosen else {'未達分級'})
+    return chosen
 
 def save_observation(venue, symbol, result):
     with sqlite3.connect(DB, timeout=30) as c:
@@ -448,7 +467,7 @@ def notify(venue,symbol,row):
         else: confirmation='未通過'
         missing=', '.join(k for k,v in checks.items() if not v)
         tp1=row['price']+(row['target']-row['price'])*(1.5/RISK_REWARD)
-        message=(f'🔔 BinanceWin V5.4｜{reason}｜{row["direction"]} {row["grade"]} {row["score"]}/100\n'
+        message=(f'🔔 BinanceWin V5.5｜{reason}｜{row["direction"]} {row["grade"]} {row["score"]}/100\n'
                  f'{venue}｜{symbol}｜{tw_time(row["candle"])}\n'
                  f'進場參考 {fmt_price(row["price"])}｜SL {fmt_price(row["stop"])}\n'
                  f'TP1 {fmt_price(tp1)}｜TP2 {fmt_price(row["target"])}\n'
@@ -560,7 +579,9 @@ def scan_once():
             symbols=probe();candles(name,symbols[0],'15m',60);venue=name;break
         except Exception:notes.append(name+' unavailable')
     stats=dict(venue=venue or 'NONE',attempted=0,successful=0,crypto_listed=0,equity_matched=0,equity_missing=EQUITY_SYMBOLS[:],equity_verified=0,equity_unverified=[],candidates=0,watch=0,sent=0,errors=0,notes=notes)
+    stats.update(watch_rows=[], rejection_counts={}, diagnosed=0)
     if not venue:return stats
+    diagnostics_counts=Counter()
     stats['crypto_listed']=len(symbols);extras=[]
     try:
         extras,missing=equity_universe(venue);stats.update(equity_matched=len(extras),equity_missing=missing,equity_verified=sum(x in VERIFIED_EQUITY_CONTRACTS for x in extras),equity_unverified=[x for x in extras if x not in VERIFIED_EQUITY_CONTRACTS])
@@ -582,7 +603,28 @@ def scan_once():
             stats['successful']+=1; equity=symbol.split('-')[0] in EQUITY_SYMBOLS
             if equity and symbol not in VERIFIED_EQUITY_CONTRACTS:continue
             oi,fr=derivatives(venue,symbol,int(d.iloc[-1].close_ms))
-            for r in assess(__import__("sys").modules[__name__],d,h,f,m,btc,oi,fr,equity):
+            diagnostics={}
+            rows=assess(__import__("sys").modules[__name__],d,h,f,m,btc,oi,fr,equity,diagnostics=diagnostics)
+            stats['diagnosed']+=1
+            # Count each reason at most once per analyzed symbol. These are overlapping counts.
+            reasons=set(diagnostics.get('reasons',{'技術資料不足'}))
+            strict=next((item for item in rows if item['mode']=='strict'),None)
+            if strict:
+                reasons.update(failed_extended(strict['checks'],oi,fr,btc))
+                if strict['grade']!='強訊號':
+                    past=d.iloc[-21:-1]; sign=1 if strict['direction']=='偏多' else -1
+                    edge=float(past.high.max() if sign==1 else past.low.min())
+                    boundary=edge+sign*BREAKOUT_BUFFER_ATR*strict['atr']
+                    stats['watch_rows'].append(watch_entry(venue,symbol,strict,boundary,reasons))
+                else:
+                    reasons.clear()
+            if not strict and reasons != {'事件封鎖'}:
+                # Data health counts remain visible even if an earlier technical gate blocked assessment.
+                if oi is None or not np.isfinite(oi): reasons.add('OI缺資料')
+                elif oi<0: reasons.add('OI下降')
+                if fr is None or not np.isfinite(fr): reasons.add('費率缺資料')
+            tally(diagnostics_counts,reasons)
+            for r in rows:
                 if r['mode']=='strict':
                     if r['grade']=='強訊號':stats['candidates']+=1;ranked.append((symbol,r))
                     else:stats['watch']+=1
@@ -598,21 +640,47 @@ def scan_once():
             if last and time.time()-float(last)<ALERT_COOLDOWN_MIN*60:continue
             if in_event_blackout(datetime.now(timezone.utc)):continue
             if not queue_tracking(venue,symbol,r):continue
-            telegram(f"🎯 BinanceWin V5.4｜{symbol} {r['direction']} {r['score']}分\n進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}\nADX {r['adx']:.1f}｜放量 {r['volume']:.2f}×｜OI {r['oi']:+.1%}｜費率 {r['funding']:.4%}\n狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}\n僅供研究，不自動下單")
+            telegram(f"🎯 BinanceWin V5.5｜{symbol} {r['direction']} {r['score']}分\n進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}\nADX {r['adx']:.1f}｜放量 {r['volume']:.2f}×｜OI {r['oi']:+.1%}｜費率 {r['funding']:.4%}\n狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}\n僅供研究，不自動下單")
             set_state(key,time.time());stats['sent']+=1
         except Exception:LOG.warning('alert failed %s',symbol)
-    LOG.info('Scan complete: %s',json.dumps(stats,ensure_ascii=False));return stats
+    stats['rejection_counts']=dict(diagnostics_counts)
+    stats['scan_completed']=time.time()
+    LOG.info('Scan complete: %s',json.dumps({k:v for k,v in stats.items() if k!='watch_rows'},ensure_ascii=False))
+    return stats
 
 def status_message(stats,last_error=None):
     now=datetime.now(TZ).strftime('%Y/%m/%d %H:%M 台灣時間')
     rate=100*stats['successful']/stats['attempted'] if stats['attempted'] else 0
-    return (f'📡 BinanceWin V5.4 每小時狀態\n時間：{now}\n行情來源：{stats["venue"]}\n'
+    return (f'📡 BinanceWin V5.5 每小時狀態\n時間：{now}\n行情來源：{stats["venue"]}\n'
             f'去重後掃描：{stats["successful"]}/{stats["attempted"]}（{rate:.0f}%）\n'
             f'加密熱門名單：{stats.get("crypto_listed", 0)}｜指定代號匹配：{stats.get("equity_matched", 0)}/{len(EQUITY_SYMBOLS)}\n'
             f'未匹配：{", ".join(stats.get("equity_missing", [])) or "無"}\n'
             f'強訊號：{stats["candidates"]}｜候選/觀察：{stats["watch"]}｜已發通知：{stats["sent"]}\n'
             f'單幣錯誤：{stats["errors"]}｜異常：{last_error or "; ".join(stats["notes"]) or "無"}\n'
             f'追蹤中：{tracking_count()}｜市場：{stats.get("regime","未知")}\n僅供研究，不自動下單。')
+
+def send_hourly_status(stats,last_error=None):
+    """Report observations with the existing heartbeat; persist cooldown only after send."""
+    now=time.time()
+    try:
+        cached=json.loads(get_state(STATS_KEY) or '{}')
+        if not isinstance(cached,dict): cached={}
+        sent={k:v for k,v in cached.items() if isinstance(v,(float,int)) and 0<=now-v<86400}
+    except (TypeError,ValueError):
+        sent={}
+    message=status_message(stats,last_error)
+    # Suppress stale watch prices following a failed scan.
+    if not last_error:
+        digest, keys=build_digest(stats,now,sent,maximum=CANDIDATE_DIGEST_MAX if CANDIDATE_DIGEST_ENABLED else 0,
+                                  cooldown=CANDIDATE_DIGEST_COOLDOWN_MIN*60,max_age=CANDIDATE_DIGEST_MAX_AGE)
+        message+='\n\n'+digest
+    else:
+        keys=[]
+    telegram(message)
+    if keys:
+        sent.update({key:now for key in keys})
+        set_state(STATS_KEY,json.dumps(sent,ensure_ascii=False))
+
 
 def backup_database():
     """Consistent SQLite backup on same persistent mount. Local backup is not off-site."""
@@ -642,14 +710,14 @@ def legacy_daily_report():
         avg=sum(p for _,p in closed)/len(closed)
         result=f'{len(closed)} 筆｜淨正報酬比例 {win:.1%}｜平均 {avg:+.2f}%'
     else: result='尚無已結算訊號'
-    return (f'📊 BinanceWin V5.4 每日模擬報告｜{datetime.now(TZ):%Y/%m/%d}\n'
+    return (f'📊 BinanceWin V5.5 每日模擬報告｜{datetime.now(TZ):%Y/%m/%d}\n'
             f'近24小時：強訊號 {counts.get("強訊號",0)}｜候選 {counts.get("候選訊號",0)}｜觀察 {counts.get("觀察訊號",0)}\n'
             f'近24小時結算：{result}\n未結算：{pending} 筆\n'
             f'歷史強訊號：{v5_summary()}\n模擬不等於實盤，無自動下單。')
 
 def daily_report():
     from backtest import metrics
-    lines=['📊 BinanceWin V5.4 每日研究報告（累計；未含資金費實際結算）']
+    lines=['📊 BinanceWin V5.5 每日研究報告（累計；未含資金費實際結算）']
     with sqlite3.connect(DB) as c:
         groups=c.execute('SELECT DISTINCT mode,exit_mode,grade FROM v53').fetchall()
         ranking=[]
@@ -674,13 +742,13 @@ def main():
     init_tracking()
     LOG.info('DB_PATH=%s persistent_mount_check=%s',DB,DB.parent == Path('/data'))
     if os.getenv('TEST_TELEGRAM', '0') == '1':
-        telegram('\u2705 BinanceWin V5.4 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
+        telegram('\u2705 BinanceWin V5.5 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
         return
     if os.getenv('ONCE', '0') == '1':
         stats = scan_once()
-        telegram(status_message(stats))
+        send_hourly_status(stats)
         return
-    LOG.info('BinanceWin V5.4 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
+    LOG.info('BinanceWin V5.5 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
     last_stats = {'venue': 'WAITING', 'attempted': 0, 'successful': 0, 'candidates': 0, 'watch': 0, 'crypto_listed': 0, 'equity_matched': 0, 'equity_missing': EQUITY_SYMBOLS[:], 'equity_unverified': [], 'sent': 0, 'errors': 0, 'notes': []}
     last_error = None
     while True:
@@ -725,7 +793,7 @@ def main():
         hour = int(time.time() // 3600)
         if get_state('last_heartbeat_hour') != str(hour):
             try:
-                telegram(status_message(last_stats, last_error))
+                send_hourly_status(last_stats, last_error)
                 set_state('last_heartbeat_hour', hour)
                 LOG.info('Hourly status sent for UTC hour %s', hour)
             except Exception:

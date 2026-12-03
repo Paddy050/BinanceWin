@@ -8,8 +8,8 @@ def adx(d,n=14):
     smooth=lambda x:x.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
     p=100*smooth(up.where((up>down)&(up>0),0))/smooth(tr); m=100*smooth(down.where((down>up)&(down>0),0))/smooth(tr)
     return float(smooth(100*(p-m).abs()/(p+m).replace(0,np.nan)).iloc[-1])
-def assess(w,d,h,f,m,btc,oi,funding,equity=False):
-    r=w.evaluate(d,h,f,m,historical=True)
+def assess(w,d,h,f,m,btc,oi,funding,equity=False,diagnostics=None):
+    r=w.evaluate(d,h,f,m,historical=True,**({'diagnostics':diagnostics} if diagnostics is not None else {}))
     if not r:return []
     s=1 if r['direction']=='偏多' else -1; a=r['atr']; p=r['price']; t=int(d.iloc[-1].close_ms)
     strength=adx(h[h.close_ms<=t]); checks=dict(r['checks']); checks['ADX']=bool(strength>=25)
