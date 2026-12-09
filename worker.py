@@ -1,4 +1,4 @@
-"""BinanceWin V5.5 - public futures market research alerts; never places orders."""
+"""BinanceWin V5.6 - public futures market research alerts; never places orders."""
 import os
 import time
 import json
@@ -18,7 +18,7 @@ import pandas as pd
 
 LOG = logging.getLogger('binancewin')
 HTTP = requests.Session()
-HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.5'})
+HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.6'})
 DB = Path(os.getenv('DB_PATH', str(Path(__file__).with_name('scanner.sqlite3'))))
 TIMEOUT = float(os.getenv('HTTP_TIMEOUT', '12'))
 TOP_N = max(1, min(100, int(os.getenv('TOP_N', '30'))))
@@ -434,6 +434,20 @@ def telegram(message):
     if not result.get('ok'):
         raise RuntimeError(f'Telegram error: {result.get("description")}')
 
+def radar56_telegram(message):
+    # Keep the original worker's HTTP session and scheduling independent.
+    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+    if not token or not chat:
+        raise RuntimeError('Missing Telegram variables')
+    try:
+        r = requests.post(f'https://api.telegram.org/bot{token}/sendMessage',
+                          json={'chat_id': chat, 'text': message}, timeout=(4, 7))
+        if not r.ok or not r.json().get('ok'):
+            raise RuntimeError('Telegram send rejected')
+    except requests.RequestException:
+        raise RuntimeError('Telegram network error') from None
+
+
 def tw_time(iso):
     return datetime.fromisoformat(iso).astimezone(TZ).strftime('%Y/%m/%d %H:%M')
 
@@ -742,13 +756,18 @@ def main():
     init_tracking()
     LOG.info('DB_PATH=%s persistent_mount_check=%s',DB,DB.parent == Path('/data'))
     if os.getenv('TEST_TELEGRAM', '0') == '1':
-        telegram('\u2705 BinanceWin V5.5 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
+        telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
         return
     if os.getenv('ONCE', '0') == '1':
         stats = scan_once()
         send_hourly_status(stats)
         return
-    LOG.info('BinanceWin V5.5 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
+    try:
+        from radar56 import start as start_radar56
+        start_radar56(DB, radar56_telegram)
+    except Exception:
+        LOG.exception('V5.6 optional radar failed to start; original scan continues')
+    LOG.info('BinanceWin V5.6 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
     last_stats = {'venue': 'WAITING', 'attempted': 0, 'successful': 0, 'candidates': 0, 'watch': 0, 'crypto_listed': 0, 'equity_matched': 0, 'equity_missing': EQUITY_SYMBOLS[:], 'equity_unverified': [], 'sent': 0, 'errors': 0, 'notes': []}
     last_error = None
     while True:
