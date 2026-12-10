@@ -230,7 +230,18 @@ def score(history, bar, min_quote, factor, require_break=True):
     values = [bar.price,bar.quote,*(x.high for x in prev),*(x.quote for x in prev)]
     if any(not math.isfinite(x) or x<0 for x in values) or not bar.price or bar.quote < min_quote:
         return None
-    med = statistics.median(x.quote for x in prev)
+    # 成交額基線：取前 60 根「非零成交額」的中位數。薄市場常有零成交
+    # 的 1m K 線，若含零取中位數會得到 0，導致爆發當下反而判讀失敗
+    # （IOTX 2026-12-09 11:40 UTC 第一根噴發就是因此被漏掉；
+    # explosive.detect_stage1 已用同樣邏輯修過，這裡同步修正）。
+    # 非零樣本 < 10 根時改用非零均值；仍為 0 則無可信基線，不觸發。
+    nonzero = [x.quote for x in prev if x.quote > 0]
+    if len(nonzero) >= 10:
+        med = statistics.median(nonzero)
+    elif nonzero:
+        med = sum(nonzero) / len(nonzero)
+    else:
+        return None
     if med <= 0:  # no trustworthy relative volume baseline
         return None
     level = max(x.high for x in prev[-30:])
@@ -373,6 +384,12 @@ def market_loop(db,send):
     cool=max(60,int(os.getenv("RADAR56_COOLDOWN_MIN","30"))*60)
     wsbase=os.getenv("RADAR56_WS","wss://fstream.binance.com/market/stream?streams=")
     attempted={}
+    # 爆發通道（影子模式）：每幣種一份 1m 全 K 線歷史（o/h/l/c/q，
+    # Bar 沒有 open/low 所以另外存）與 Stage 2 追蹤狀態。
+    # 開關：RADAR56_EXPLOSIVE_ENABLED，預設開啟（只觀察、不發強訊號）。
+    explosive_enabled = os.getenv("RADAR56_EXPLOSIVE_ENABLED", "1") == "1"
+    expl_bars = {}
+    expl_state = {}
     with ThreadPoolExecutor(max_workers=6) as seeds, ThreadPoolExecutor(max_workers=3) as checks:
         queue={}
         while True:
@@ -401,6 +418,59 @@ def market_loop(db,send):
                         hist[b.t]=b
                         while len(hist)>64:
                             hist.popitem(last=False)
+                    # --- 爆發通道（影子／觀察模式）---
+                    # 只在已收盤的 1m K 線上跑 Stage 1 / Stage 2；
+                    # 任何例外都只寫 warning，絕不能拖垮原本的雷達迴圈。
+                    if explosive_enabled:
+                        try:
+                            from explosive_radar import (
+                                check_explosive_pullback, check_explosive_trigger,
+                                explosive_cooldown_ok, explosive_daily_ok,
+                                kline_to_bar, log_explosive_entry,
+                                log_explosive_stage1, record_explosive,
+                            )
+                            _bar = kline_to_bar(k)
+                            if _bar is not None and b.closed:
+                                _bars = expl_bars.setdefault(sym, [])
+                                if not _bars or _bars[-1]["t"] != _bar["t"]:
+                                    _bars.append(_bar)
+                                    while len(_bars) > 1500:
+                                        _bars.pop(0)
+                                _idx = len(_bars) - 1
+                                _state = expl_state.get(sym)
+                                if _state is None:
+                                    if explosive_cooldown_ok(db, sym, _bar["t"]) and explosive_daily_ok(db, sym, _bar["t"]):
+                                        _trig = check_explosive_trigger(_bars, _idx)
+                                        if _trig:
+                                            record_explosive(db, sym, _trig)
+                                            try:
+                                                with db_open(db) as _c:
+                                                    log_explosive_stage1(_c, "Binance", sym, _trig)
+                                            except Exception:
+                                                LOG.warning("RADAR56 explosive log failed %s", sym)
+                                            _chg = _trig.get("change_24h")
+                                            _chg_txt = f"{_chg:+.0%}" if _chg is not None else "未知"
+                                            send(f"🌋 爆發異動｜觀察中｜{sym}｜1m 收 {_trig['price']:g}｜突破 {_trig['breakout_level']:g}\n"
+                                                 f"成交額 {_trig['quote']:,.0f} U（{_trig['rvol']:.1f}×）｜24h {_chg_txt}\n"
+                                                 f"僅觀察，不是進場訊號；先看回踩。")
+                                            expl_state[sym] = {"trigger": _trig, "start_idx": _idx + 1}
+                                else:
+                                    _res = check_explosive_pullback(_bars, _state["trigger"], _state["start_idx"])
+                                    if _res is not None:
+                                        # Stage 2 完成只寫 signal_features（候選訊號），
+                                        # 不發 Telegram、不升為強訊號；放棄／否決／跳過也清狀態。
+                                        if "entry" in _res:
+                                            try:
+                                                with db_open(db) as _c:
+                                                    log_explosive_entry(_c, "Binance", sym, _state["trigger"], _res)
+                                            except Exception:
+                                                LOG.warning("RADAR56 explosive entry log failed %s", sym)
+                                        expl_state.pop(sym, None)
+                                    elif _bars[-1]["t"] > _state["trigger"]["t"] + 360 * 60_000:
+                                        # 超過 6 小時回踩窗仍未完成：放棄本次觸發。
+                                        expl_state.pop(sym, None)
+                        except Exception:
+                            LOG.warning("RADAR56 explosive check failed %s", sym)
                     for s, f in list(queue.items()):
                         if f.done():
                             del queue[s]

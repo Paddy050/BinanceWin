@@ -241,6 +241,46 @@ def candles(venue, symbol, interval, limit=220):
     df = df.drop_duplicates('open_ms').sort_values('open_ms').reset_index(drop=True)
     return df[df.close_ms < int(time.time() * 1000)].reset_index(drop=True)
 
+def cvd_proxy_from_bars(closes, opens, quote_volumes):
+    """K 線量價代理（CVD proxy），純函式，方便單元測試。
+
+    以收盤漲跌方向為符號、quote_volume 為權重加總，再除以總成交額，
+    值域 -1~1。輸入長度不一致、總成交額 <= 0、或有非有限數時回傳 None。
+    這不是真正的 taker CVD：公開 K 線沒有 taker 買賣拆分。
+    """
+    try:
+        if not (len(closes) == len(opens) == len(quote_volumes)) or not closes:
+            return None
+        total = 0.0
+        signed = 0.0
+        for close, open_, qvol in zip(closes, opens, quote_volumes):
+            close, open_, qvol = float(close), float(open_), float(qvol)
+            if not all(np.isfinite(x) for x in (close, open_, qvol)) or qvol < 0:
+                return None
+            total += qvol
+            signed += (1.0 if close > open_ else -1.0 if close < open_ else 0.0) * qvol
+        return signed / total if total > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def funding_percentile(history, current):
+    """當前資金費率在 history 裡的分位（0~1），純函式。
+
+    history 樣本 < 10 筆回傳 None（分位不可信）；current 非有限數
+    回傳 None。
+    """
+    try:
+        if current is None or not np.isfinite(float(current)):
+            return None
+        rates = [float(x) for x in history]
+    except (TypeError, ValueError):
+        return None
+    if len(rates) < 10 or any(not np.isfinite(x) for x in rates):
+        return None
+    return sum(1 for x in rates if x <= float(current)) / len(rates)
+
+
 def macd_hist(close):
     m = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     return m - m.ewm(span=9, adjust=False).mean()
@@ -367,9 +407,14 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False, diagnostics=None):
             continue
         target=entry+sign*stop_distance*RISK_REWARD
         missing=[name for name,passed in [('4H趨勢',trend4),('1H動能',trend1),('5M確認',trend5),('突破',breakout),('放量',volume_ok),('RSI',rsi_ok),('KDJ',momentum)] if not passed]
+        # cvd_proxy：K 線量價代理（不是真正的 taker CVD）。
+        # 最近 20 根已收盤 15m K 線，記錄用，不進評分、不改門檻。
+        _recent = d15.iloc[-20:]
+        cvd_proxy = cvd_proxy_from_bars(
+            list(_recent.close), list(_recent.open), list(_recent.quote_volume))
         results.append({'direction':direction,'grade':grade,'score':int(score),'missing':missing,'price':entry,
                         'stop':stop,'target':target,'atr':volatility,'volume':volume,'rsi':rv,'k':kval,'d':dval,
-                        'j':jval,'macd':macd1,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
+                        'j':jval,'macd':macd1,'macd_4h':macd4,'cvd_proxy':cvd_proxy,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
     chosen=max(results,key=lambda r:r['score']) if results else None
     if diagnostics is not None and compared:
         best=next(item for item in compared if item[1]==chosen['direction']) if chosen else max(compared,key=lambda x:x[0])
@@ -562,9 +607,19 @@ def init53():
     with sqlite3.connect(DB) as c:
         c.execute("CREATE TABLE IF NOT EXISTS v53 (venue TEXT,symbol TEXT,mode TEXT,exit_mode TEXT,t INTEGER,grade TEXT,payload TEXT,outcome TEXT,net REAL,r REAL,exit_ms INTEGER,PRIMARY KEY(venue,symbol,mode,exit_mode,t))")
         c.execute("CREATE TABLE IF NOT EXISTS oi53 (venue TEXT,symbol TEXT,t INTEGER,oi REAL,PRIMARY KEY(venue,symbol,t))")
+        c.execute("CREATE TABLE IF NOT EXISTS funding53 (venue TEXT,symbol TEXT,t INTEGER,rate REAL,PRIMARY KEY(venue,symbol,t))")
 
 def derivatives(venue,symbol,t):
-    oi=funding=None
+    """回傳 (oi_1h, funding, oi_24h, funding_pctile_7d)。
+
+    oi_1h：與約 1 小時前 oi53 紀錄的變化比率（舊行為，不變）。
+    oi_24h：與約 24 小時前最近一筆 oi53 紀錄的變化比率；沒有
+        24 小時前的紀錄就回傳 None，絕不拿 1 小時的值假裝是 24 小時。
+    funding_pctile_7d：當前資金費率在過去 7 天 funding53 紀錄裡的
+        分位（0~1）；歷史樣本 < 10 筆就回傳 None（分位不可信）。
+    任何一項拿不到都回傳 None，不影響評分與門檻，只影響記錄。
+    """
+    oi=funding=oi_24h=funding_pctile=None
     try:
         if venue=='OKX':
             x=okx_get('/api/v5/public/open-interest',{'instType':'SWAP','instId':symbol})[0]; value=float(x['oi']); stamp=int(x['ts'])
@@ -573,13 +628,20 @@ def derivatives(venue,symbol,t):
         with sqlite3.connect(DB) as c:
             old=c.execute('SELECT oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY t DESC LIMIT 1',(venue,symbol,stamp-4500000,stamp-3600000)).fetchone()
             c.execute('INSERT OR IGNORE INTO oi53 VALUES(?,?,?,?)',(venue,symbol,stamp,value))
+            old24=c.execute('SELECT oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY ABS(t-?) LIMIT 1',(venue,symbol,stamp-90000000,stamp-82800000,stamp-86400000)).fetchone()
         if old and old[0]>0:oi=value/old[0]-1
+        if old24 and old24[0]>0:oi_24h=value/old24[0]-1
     except Exception: LOG.warning('OI unavailable %s',symbol)
     try:
         if venue=='OKX':funding=float(okx_get('/api/v5/public/funding-rate',{'instId':symbol})[0]['fundingRate'])
         else:funding=float(bingx_get('/openApi/swap/v2/quote/premiumIndex',{'symbol':symbol})['lastFundingRate'])
+        stamp=int(time.time()*1000)
+        with sqlite3.connect(DB) as c:
+            c.execute('INSERT OR IGNORE INTO funding53 VALUES(?,?,?,?)',(venue,symbol,stamp,funding))
+            history=[row[0] for row in c.execute('SELECT rate FROM funding53 WHERE venue=? AND symbol=? AND t>=? ORDER BY t',(venue,symbol,stamp-7*86400000)).fetchall()]
+        funding_pctile = funding_percentile(history, funding)
     except Exception:LOG.warning('Funding unavailable %s',symbol)
-    return oi,funding
+    return oi,funding,oi_24h,funding_pctile
 
 def settle53(venue,symbol,d):
     with sqlite3.connect(DB) as c:
@@ -632,7 +694,7 @@ def scan_once():
             if min(map(len,(d,h,f,m)))<40 or time.time()*1000-int(d.iloc[-1].close_ms)>MAX_CANDLE_AGE_MIN*60000:raise MarketError('stale/short history')
             stats['successful']+=1; equity=symbol.split('-')[0] in EQUITY_SYMBOLS
             if equity and symbol not in VERIFIED_EQUITY_CONTRACTS:continue
-            oi,fr=derivatives(venue,symbol,int(d.iloc[-1].close_ms))
+            oi,fr,oi_24h,funding_pctile=derivatives(venue,symbol,int(d.iloc[-1].close_ms))
             diagnostics={}
             rows=assess(__import__("sys").modules[__name__],d,h,f,m,btc,oi,fr,equity,diagnostics=diagnostics)
             stats['diagnosed']+=1
@@ -655,6 +717,11 @@ def scan_once():
                 if fr is None or not np.isfinite(fr): reasons.add('費率缺資料')
             tally(diagnostics_counts,reasons)
             for r in rows:
+                # 新因子只記錄、不進評分：24h OI 變化與 7 天資金費分位
+                # 寫進 v53 payload 與 signal_features，供下次校準用。
+                # 缺資料時是 None，log_signal 會存 NULL，絕不造假。
+                r['oi_change_24h'] = oi_24h
+                r['funding_pctile_7d'] = funding_pctile
                 if r['mode']=='strict':
                     if r['grade']=='強訊號':stats['candidates']+=1;ranked.append((symbol,r))
                     else:stats['watch']+=1

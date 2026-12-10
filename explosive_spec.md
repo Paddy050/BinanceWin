@@ -12,6 +12,30 @@ Stage 2 完成也只記為「候選訊號」，不升為強訊號、不發進場
 實作見 `explosive.py`（純函式，stdlib only），測試見 `test_explosive.py`，
 IOTX 回測見 `backtest_iotx.md`。
 
+## 2026-12-11 接入 radar56（仍是影子／觀察模式）
+
+- 接線模組：`explosive_radar.py`（純函式＋SQLite 讀寫，不連網、不下單、
+  不發 Telegram 強訊號），把 `explosive.py` 接進 `radar56.py` 的
+  `market_loop()` 1m 觀察迴圈。
+- Stage 1 觸發時：寫入 `radar56` 表（`kind='explosive'`，供冷卻／每日上限
+  查詢）、寫 `signal_features`（`mode='explosive'`、`grade='觀察訊號'`），
+  並發一則「🌋 爆發異動｜觀察中」Telegram 訊息，文案明確寫「僅觀察，
+  不是進場訊號；先看回踩」。
+- Stage 2 回踩確認完成時：只寫 `signal_features`
+  （`mode='explosive'`、`grade='候選訊號'`），不發 Telegram、不升為強訊號。
+  放棄／否決／風險過小也只清狀態，不發訊息。
+- 限制：每幣種冷卻 60 分鐘、每日上限 2 次（與 `explosive.DEFAULTS` 一致）。
+  24h 漲跌幅需要 1,440 根 1m K 線（24 小時）才能算，部署初期
+  `change_24h` 會是 NULL，Stage 1 會跳過 24h 漲幅檢查（只看突破＋成交額），
+  等歷史累積滿 24 小時後才開始檢查。
+- 隔離：整個爆發檢查包在 try/except 裡，任何例外只寫 warning，
+  絕不能拖垮原本的雷達迴圈；可用環境變數
+  `RADAR56_EXPLOSIVE_ENABLED=0` 關掉。
+- `radar56.score()` 的成交額基線已同步修正：取前 60 根「非零成交額」
+  的中位數（非零樣本 < 10 根時改用非零均值，全為零則不觸發），
+  修掉 IOTX 2026-12-09 11:40 UTC 第一根噴發被漏掉的 bug
+  （零成交額 K 線把中位數拉成 0）。
+
 ## 為什麼需要另一條通道
 
 15 分鐘強訊號的設計目標是「趨勢跟隨、避免追價」：

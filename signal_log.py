@@ -62,7 +62,12 @@ CREATE TABLE IF NOT EXISTS signal_features (
     room_r REAL,
     retest INTEGER,
     oi_change REAL,
+    oi_change_24h REAL,
     funding_rate REAL,
+    funding_pctile_7d REAL,
+    cvd_proxy REAL,
+    rvol REAL,
+    change_24h REAL,
     btc_direction INTEGER,
     regime TEXT,
     spread_bps REAL,
@@ -116,8 +121,20 @@ def _utc_now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
 
 
+# 新版新增的欄位（2026-12-11 雷達優化）。既有資料庫不會因為
+# CREATE TABLE IF NOT EXISTS 而多出欄位，所以 init 時要逐欄檢查、
+# 缺了就 ALTER TABLE 補上；新欄位一律可為 NULL，舊列不受影響。
+_NEW_COLUMNS = (
+    ("oi_change_24h", "REAL"),
+    ("funding_pctile_7d", "REAL"),
+    ("cvd_proxy", "REAL"),
+    ("rvol", "REAL"),
+    ("change_24h", "REAL"),
+)
+
+
 def init_signal_log(conn):
-    """建立 signal_features 表（如果還沒有的話）。
+    """建立 signal_features 表（如果還沒有的話），並補齊新欄位。
 
     參數：
         conn: 一個 sqlite3 連線。呼叫端負責 commit。
@@ -125,6 +142,15 @@ def init_signal_log(conn):
     回傳：None。
     """
     conn.execute(_CREATE_TABLE_SQL)
+    try:
+        existing = {row[1] for row in conn.execute(
+            "PRAGMA table_info(signal_features)").fetchall()}
+    except sqlite3.OperationalError:
+        return
+    for name, coltype in _NEW_COLUMNS:
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE signal_features ADD COLUMN {name} {coltype}")
 
 
 def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
@@ -137,10 +163,22 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
         r: assess() 回傳的單筆訊號 dict。欄位都用 .get() 安全取值，
            缺欄位就存 NULL，不會因為少一個 key 就炸掉。
            預期欄位：direction, mode, grade, score, adx, rsi, k, d, j,
-           macd（= 1h MACD 柱）, macd_4h（若有）, volume（= 放量倍數）,
-           atr, extension_atr, room_r, retest, oi（= OI 變化比率）,
-           funding（= 資金費率）, price（= 進場參考價）, stop, target,
-           lo, hi, t（訊號 K 線 close_ms）。
+           macd（= 1h MACD 柱）, macd_4h（= 4h MACD 柱，worker.evaluate()
+           已回傳，不再是 NULL）, volume（= 放量倍數）,
+           atr, extension_atr, room_r, retest, oi（= OI 變化比率，1 小時）,
+           oi_change_24h（= OI 24 小時變化比率）, funding（= 資金費率）,
+           funding_pctile_7d（= 當前資金費率在過去 7 天的分位，0~1）,
+           cvd_proxy（= K 線量價代理，見下方說明）, rvol（= 爆發通道
+           成交額相對中位數倍數）, change_24h（= 爆發通道 24 小時漲跌幅）,
+           price（= 進場參考價）, stop, target, lo, hi,
+           t（訊號 K 線 close_ms）。
+
+    cvd_proxy 的定義（量價代理，不是真正的 taker CVD）：
+    最近 20 根已收盤 15m K 線，以收盤漲跌方向為符號、quote_volume
+    為權重加總，再除以總成交額，值域 -1~1。正值代表近期成交額
+    偏向收漲的 K 線，負值相反。OKX / BingX 的公開 K 線沒有
+    taker 買賣拆分，所以真正的 CVD 目前沒有穩定公開來源，
+    這欄先用代理值記錄，絕不假裝它是 taker CVD。
         btc_direction: 1（多頭）/ -1（空頭）/ 0（震盪）/ None（缺資料）。
         regime: 例如 '多頭' / '空頭' / '震盪' / '未知'，或 None。
         spread_bps: 買賣價差（bps），沒有就傳 None（存 NULL）。
@@ -165,54 +203,62 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
         if not math.isfinite(atr_pct):
             atr_pct = None
 
-    # macd_4h：目前的 r 只有 'macd'（1h MACD 柱），沒有 4h MACD。
-    # 這裡先留欄位，接受 r 裡若有的 'macd_4h' / 'macd4'，沒有就存 NULL，
-    # 不要用 1h 的值去假裝是 4h。
+    # macd_4h：worker.evaluate() 已把 4h MACD 柱放進 r['macd_4h']，
+    # 這裡直接取用；舊版 r 沒有該欄位時仍存 NULL，不用 1h 的值假裝。
     macd_4h = _finite_float(r.get("macd_4h", r.get("macd4")))
 
-    row = (
-        venue,
-        symbol,
-        t,
-        r.get("direction"),
-        r.get("mode") or "",
-        r.get("grade") or "",
-        _finite_int(r.get("score")),
-        _finite_float(r.get("adx")),
-        _finite_float(r.get("rsi")),
-        _finite_float(r.get("k")),
-        _finite_float(r.get("d")),
-        _finite_float(r.get("j")),
-        _finite_float(r.get("macd")),
-        macd_4h,
-        _finite_float(r.get("volume")),
-        atr,
-        atr_pct,
-        _finite_float(r.get("extension_atr", r.get("extension"))),
-        _finite_float(r.get("room_r")),
-        1 if r.get("retest") else 0,
-        _finite_float(r.get("oi")),
-        _finite_float(r.get("funding")),
-        _finite_int(btc_direction),
-        regime,
-        _finite_float(spread_bps),
-        price,
-        _finite_float(r.get("stop")),
-        _finite_float(r.get("target")),
-        _finite_float(r.get("lo")),
-        _finite_float(r.get("hi")),
-        None,  # outcome：寫入時還不知道，等結算再用 update_outcome() 補
-        None,  # net_pct
-        None,  # r_multiple
-        None,  # mfe
-        None,  # mae
-        None,  # exit_ms
-        _utc_now_iso(),
-    )
+    # 具名欄位寫入：既有資料庫經 ALTER TABLE 補欄位後，欄位順序與
+    # 新建表不同，位置寫入會錯欄；具名寫入不受欄位順序影響。
+    row = {
+        "venue": venue,
+        "symbol": symbol,
+        "t": t,
+        "direction": r.get("direction"),
+        "mode": r.get("mode") or "",
+        "grade": r.get("grade") or "",
+        "score": _finite_int(r.get("score")),
+        "adx": _finite_float(r.get("adx")),
+        "rsi": _finite_float(r.get("rsi")),
+        "k": _finite_float(r.get("k")),
+        "d": _finite_float(r.get("d")),
+        "j": _finite_float(r.get("j")),
+        "macd_1h": _finite_float(r.get("macd")),
+        "macd_4h": macd_4h,
+        "volume_multiple": _finite_float(r.get("volume")),
+        "atr": atr,
+        "atr_pct": atr_pct,
+        "extension_atr": _finite_float(r.get("extension_atr", r.get("extension"))),
+        "room_r": _finite_float(r.get("room_r")),
+        "retest": 1 if r.get("retest") else 0,
+        "oi_change": _finite_float(r.get("oi")),
+        "oi_change_24h": _finite_float(r.get("oi_change_24h")),
+        "funding_rate": _finite_float(r.get("funding")),
+        "funding_pctile_7d": _finite_float(r.get("funding_pctile_7d")),
+        "cvd_proxy": _finite_float(r.get("cvd_proxy")),
+        "rvol": _finite_float(r.get("rvol")),
+        "change_24h": _finite_float(r.get("change_24h")),
+        "btc_direction": _finite_int(btc_direction),
+        "regime": regime,
+        "spread_bps": _finite_float(spread_bps),
+        "entry": price,
+        "stop": _finite_float(r.get("stop")),
+        "target": _finite_float(r.get("target")),
+        "lo": _finite_float(r.get("lo")),
+        "hi": _finite_float(r.get("hi")),
+        "outcome": None,  # 寫入時還不知道，等結算再用 update_outcome() 補
+        "net_pct": None,
+        "r_multiple": None,
+        "mfe": None,
+        "mae": None,
+        "exit_ms": None,
+        "created_utc": _utc_now_iso(),
+    }
+    columns = ", ".join(row.keys())
+    placeholders = ", ".join("?" * len(row))
     cursor = conn.execute(
-        "INSERT OR IGNORE INTO signal_features VALUES "
-        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        row,
+        f"INSERT OR IGNORE INTO signal_features ({columns}) "
+        f"VALUES ({placeholders})",
+        tuple(row.values()),
     )
     return cursor.rowcount > 0
 
@@ -293,6 +339,9 @@ def feature_summary(conn):
             'by_regime': {'多頭': 300, '震盪': 934},
             'null_oi_change': 1190,      # OI 缺資料的筆數
             'null_funding_rate': 12,     # 資金費率缺資料的筆數
+            'null_oi_change_24h': 1190,  # OI 24h 缺資料的筆數
+            'null_funding_pctile_7d': 1234,  # 資金費 7 天分位缺資料（歷史不足 10 筆）
+            'null_cvd_proxy': 0,         # CVD 代理缺資料的筆數
             'with_outcome': 900,         # 已有結算結果的筆數
             'terminal_outcome': 850,     # 已是終端結果的筆數
         }
@@ -306,6 +355,9 @@ def feature_summary(conn):
         "by_regime": {},
         "null_oi_change": 0,
         "null_funding_rate": 0,
+        "null_oi_change_24h": 0,
+        "null_funding_pctile_7d": 0,
+        "null_cvd_proxy": 0,
         "with_outcome": 0,
         "terminal_outcome": 0,
     }
@@ -326,6 +378,17 @@ def feature_summary(conn):
         summary["null_funding_rate"] = conn.execute(
             "SELECT COUNT(*) FROM signal_features WHERE funding_rate IS NULL"
         ).fetchone()[0]
+        # 新欄位在舊資料庫上可能尚未補齊：欄位不存在時計為全部缺失，
+        # 而不是讓健康檢查炸掉。
+        for column, key in (("oi_change_24h", "null_oi_change_24h"),
+                            ("funding_pctile_7d", "null_funding_pctile_7d"),
+                            ("cvd_proxy", "null_cvd_proxy")):
+            try:
+                summary[key] = conn.execute(
+                    f"SELECT COUNT(*) FROM signal_features WHERE {column} IS NULL"
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                summary[key] = summary["total"]
         summary["with_outcome"] = conn.execute(
             "SELECT COUNT(*) FROM signal_features WHERE outcome IS NOT NULL"
         ).fetchone()[0]
@@ -344,6 +407,9 @@ def feature_summary(conn):
             "by_regime": {},
             "null_oi_change": 0,
             "null_funding_rate": 0,
+            "null_oi_change_24h": 0,
+            "null_funding_pctile_7d": 0,
+            "null_cvd_proxy": 0,
             "with_outcome": 0,
             "terminal_outcome": 0,
         }

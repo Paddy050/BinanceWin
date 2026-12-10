@@ -1,3 +1,10 @@
+## 2026-12-11 更新（雷達優化，三階段一次做完）
+
+- 數據補齊：`signal_features` 新增 `oi_change_24h`（24h OI 變化）、`funding_pctile_7d`（7 天資金費分位）、`cvd_proxy`（K 線量價代理，不是真正的 taker CVD）、`rvol`／`change_24h`（爆發通道）；`macd_4h` 改由 `worker.evaluate()` 回傳，不再是 NULL。既有資料庫由 `init_signal_log()` 用 `ALTER TABLE` 補欄位，舊列不受影響。缺資料存 NULL，絕不造假。評分、90 / 80 / 70 門檻、權重全部不變。
+- 因子驗證：詳見 `FACTOR_VALIDATION.md`。ADX ≥ 25、check_room 兩邊都微弱正向但不足以改門檻；其餘（room_r 數值 ≥ 1.5R、ADX＋空間組合、OI ≥ 0、資金費通過）全部不採用。沒有改任何門檻。
+- 爆發通道整合（影子模式）：`explosive_radar.py` 把 `explosive.py` 接進 `radar56.py` 的 1m 觀察迴圈；Stage 1 只發「🌋 爆發異動｜觀察中」訊息並寫 `signal_features`（`mode='explosive'`），Stage 2 只寫 `signal_features`，不發強訊號。`radar56.score()` 的零成交額中位數問題已修（IOTX 第一根噴發曾因此漏掉）。每幣種冷卻 60 分鐘、每日上限 2 次。
+- 詳見 `RELEASE_NOTES.md`。基底版本：main，head cddde2d2494e76bc08b0663954d3e3df169f75d9（2026-12-10 刪除 Telegram 診斷行之後）。
+
 ## 2026-12-10 更新
 
 - 新增 `signal_features` 訊號特徵記錄表（`signal_log.py`）：每次訊號把 ADX、RSI、KDJ、MACD、放量、ATR%、回踩、OI 變化、資金費率、BTC 方向、市場環境、進場／停損／停利攤平成欄位，缺資料存 NULL，結算時再把 TP / SL / TIME、net%、R、MFE / MAE 補回。只加記錄，不改評分、門檻或通知。

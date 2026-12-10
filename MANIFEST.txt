@@ -1,14 +1,17 @@
-MANIFEST.txt
-README.md
-README_signal_log.md
-RELEASE_NOTES.md
-backtest_iotx.json
-backtest_iotx.md
-explosive.py
-explosive_spec.md
+BinanceWin 雷達優化 2026-12-11 推送檔案清單
+基底：main，head cddde2d2494e76bc08b0663954d3e3df169f75d9
+來源目錄：~/workspace/binancewin-radar-optimize/
+只推送以下 12 個有變動／新增的檔案（其餘檔案與 main 相同，不推送）：
+
+worker.py
 radar56.py
 signal_log.py
-test_explosive.py
-test_signal_log.py
-tracking54.py
-worker.py
+explosive_radar.py
+test_radar_optimize.py
+scripts/validate_factors.py
+FACTOR_VALIDATION.md
+README_signal_log.md
+explosive_spec.md
+README.md
+RELEASE_NOTES.md
+MANIFEST.txt

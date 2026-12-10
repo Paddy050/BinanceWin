@@ -34,15 +34,20 @@
 | rsi | REAL | 15m RSI（14） |
 | k / d / j | REAL | 15m KDJ |
 | macd_1h | REAL | 1h MACD 柱（`r['macd']`） |
-| macd_4h | REAL | 4h MACD 柱；目前 `r` 沒有這個欄位，先留 NULL，不要用 1h 的值假裝 |
+| macd_4h | REAL | 4h MACD 柱；2026-12-11 起 `worker.evaluate()` 已回傳，舊列仍為 NULL |
 | volume_multiple | REAL | 放量倍數（`r['volume']`，相對過去 20 根 quote_volume 中位數） |
 | atr | REAL | 15m ATR（絕對價格單位） |
 | atr_pct | REAL | `100 * atr / price`；price <= 0 或缺資料時為 NULL |
 | extension_atr | REAL | 收盤價偏離 EMA20 的 ATR 倍數（追價程度） |
 | room_r | REAL | 到最近擺動高/低的盈虧空間（R 數） |
 | retest | INTEGER | 1 = 有回踩確認，0 = 沒有 |
-| oi_change | REAL | OI 變化比率（例如 0.015 = +1.5%）；**缺資料存 NULL，絕不存 0** |
+| oi_change | REAL | OI 變化比率（1 小時，例如 0.015 = +1.5%）；**缺資料存 NULL，絕不存 0** |
+| oi_change_24h | REAL | OI 24 小時變化比率（2026-12-11 新增）；沒有 24 小時前的 OI 紀錄就存 NULL，絕不拿 1 小時的值假裝 |
 | funding_rate | REAL | 資金費率（例如 0.0002）；**缺資料存 NULL，絕不存 0** |
+| funding_pctile_7d | REAL | 當前資金費率在過去 7 天的分位（0~1，2026-12-11 新增）；歷史樣本 < 10 筆就存 NULL |
+| cvd_proxy | REAL | K 線量價代理（2026-12-11 新增，值域 -1~1）：最近 20 根已收盤 15m K 線，以收盤漲跌方向為符號、quote_volume 為權重加總再除以總成交額。**不是真正的 taker CVD**（公開 K 線沒有 taker 買賣拆分），記錄用，不進評分 |
+| rvol | REAL | 爆發通道成交額相對中位數倍數（`mode='explosive'` 的列才有） |
+| change_24h | REAL | 爆發通道 24 小時漲跌幅（`mode='explosive'` 的列才有） |
 | btc_direction | INTEGER | 1（多頭）/ -1（空頭）/ 0（震盪）/ NULL（缺資料） |
 | regime | TEXT | `多頭` / `空頭` / `震盪` / `未知`（由 btc_direction 衍生） |
 | spread_bps | REAL | 買賣價差（bps）；`scan_once()` 目前沒抓，先留 NULL |
@@ -81,6 +86,9 @@ print(feature_summary(conn))
     'by_regime': {'多頭': 300, '空頭': 400, '震盪': 534},
     'null_oi_change': 1190,     # OI 缺資料筆數：預期接近 total，見下方
     'null_funding_rate': 12,
+    'null_oi_change_24h': 1200, # 2026-12-11 新增計數（部署初期幾乎全缺）
+    'null_funding_pctile_7d': 1200,
+    'null_cvd_proxy': 0,        # cvd_proxy 只要有 K 線就能算，幾乎不缺
     'with_outcome': 900,
     'terminal_outcome': 850,
 }
@@ -161,11 +169,18 @@ HAVING COUNT(*) >= 30;
 ```sql
 SELECT COUNT(*) AS total,
        SUM(CASE WHEN oi_change IS NULL THEN 1 ELSE 0 END) AS null_oi,
+       SUM(CASE WHEN oi_change_24h IS NULL THEN 1 ELSE 0 END) AS null_oi_24h,
        SUM(CASE WHEN funding_rate IS NULL THEN 1 ELSE 0 END) AS null_funding,
+       SUM(CASE WHEN funding_pctile_7d IS NULL THEN 1 ELSE 0 END) AS null_funding_pctile,
        100.0 * SUM(CASE WHEN oi_change IS NULL THEN 1 ELSE 0 END) / COUNT(*)
          AS null_oi_pct
 FROM signal_features;
 ```
+
+新因子的驗證條件（見 `FACTOR_VALIDATION.md`）：只有在訓練期和測試期
+都正向、且每組樣本 ≥ 30 筆時才算通過；`oi_change_24h` /
+`funding_pctile_7d` / `cvd_proxy` 在 2026-12-11 還沒有足夠樣本，
+**本次只上線記錄，尚未驗證，不進評分**。
 
 ### 3.4 Walk-forward 切分（時間切分，不要隨機切分）
 
@@ -197,7 +212,8 @@ sqlite3 /data/scanner.sqlite3 <<'SQL'
 SELECT venue, symbol, t, direction, mode, grade, score,
        adx, rsi, k, d, j, macd_1h, macd_4h, volume_multiple,
        atr, atr_pct, extension_atr, room_r, retest,
-       oi_change, funding_rate, btc_direction, regime, spread_bps,
+       oi_change, oi_change_24h, funding_rate, funding_pctile_7d,
+       cvd_proxy, rvol, change_24h, btc_direction, regime, spread_bps,
        entry, stop, target, lo, hi,
        outcome, net_pct, r_multiple, mfe, mae, exit_ms, created_utc
 FROM signal_features
@@ -210,12 +226,40 @@ SQL
   `/data/scanner.sqlite3` 下長時間查詢；先備份再查。
 - `outcome` 為 NULL 的列是「還沒結算」，匯出時要保留，不要刪掉，
   校準時再用 `WHERE outcome IN ('TP','SL','TIME')` 過濾。
-- `macd_4h` 和 `spread_bps` 目前幾乎都是 NULL，這是預期的，
-  不要拿它們去填 0 或拿其他欄位的值來補。
+- `spread_bps` 目前幾乎都是 NULL，這是預期的，
+  不要拿它們去填 0 或拿其他欄位的值來補。`macd_4h` 自 2026-12-11 起
+  已由 `worker.evaluate()` 回傳，部署後的新列不再是 NULL；
+  舊列的 `macd_4h` 仍為 NULL，不要回填。
 
 ---
 
-## 5. 不在這次 PR 做的事情
+## 5. 2026-12-11 更新（雷達優化，三階段一次做完）
+
+- **數據補齊（不動評分與門檻）：** `signal_features` 新增
+  `oi_change_24h`、`funding_pctile_7d`、`cvd_proxy`、`rvol`、`change_24h`
+  五欄；`macd_4h` 改由 `worker.evaluate()` 回傳（之前是 NULL）。
+  既有資料庫由 `init_signal_log()` 用 `ALTER TABLE` 補欄位，舊列不受影響。
+  `worker.derivatives()` 現在回傳 4 元組
+  `(oi_1h, funding, oi_24h, funding_pctile_7d)`；OI 24h 變化取
+  23–25 小時前最近一筆 `oi53` 紀錄，沒有就存 NULL；資金費分位用
+  `funding53` 表（每次抓資金費都寫一筆）算過去 7 天的分位，
+  樣本 < 10 筆就存 NULL。`spread_bps` 仍為 NULL（沒有可靠來源）。
+  真正的 taker CVD 沒有穩定公開來源，所以 `cvd_proxy` 是 K 線量價代理，
+  不是 taker CVD。
+- **因子驗證（不調門檻）：** 詳見 `FACTOR_VALIDATION.md`。
+  ADX ≥ 25、check_room 兩邊都微弱正向但不足以改門檻；
+  其餘（room_r 數值 ≥ 1.5R、ADX＋空間組合、OI ≥ 0、資金費通過）
+  全部不採用。90 / 80 / 70 門檻、權重、ADX / OI / 資金費 / 回踩門檻不變。
+- **爆發通道整合（影子模式）：** 詳見 `explosive_spec.md` 新增的
+  「2026-12-11 接入 radar56」一節。`explosive_radar.py` 把
+  `explosive.py` 接進 `radar56.py` 的 1m 觀察迴圈；
+  Stage 1 只發「🌋 爆發異動｜觀察中」訊息並寫 `signal_features`
+ （`mode='explosive'`、`grade='觀察訊號'`），Stage 2 只寫
+  `signal_features`（`grade='候選訊號'`），不發強訊號。
+  `radar56.score()` 的零成交額中位數問題已修（IOTX 第一根噴發曾因此漏掉）。
+  每幣種冷卻 60 分鐘、每日上限 2 次。
+
+## 6. 不在這次 PR 做的事情
 
 - 舊資料回填：`v53` / `tracking54` 的舊 payload 不會自動轉進這張表。
   如果之後要回填，需要另外寫一次性腳本，並且要處理舊 payload
