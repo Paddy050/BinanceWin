@@ -46,13 +46,10 @@ def build_digest(stats, now, sent, maximum=3, cooldown=7200, max_age=1800):
     """Analyze only recent rows from the most recent completed scan."""
     if not 0 <= now-stats.get('scan_completed', float('-inf')) <= max_age:
         return '診斷：沒有近期完成的掃描，略過候選摘要。', []
-    counts = Counter(stats.get('rejection_counts', {}))
-    failures = '、'.join(f'{reason} {n}' for reason,n in
-                         sorted(counts.items(),key=lambda p:(-p[1],p[0]))[:3]) or '無'
-    checked = stats.get('diagnosed', 0)
-    lines = [f'嚴格版未過關前三（{checked} 個已診斷標的；原因可重複）：{failures}']
-    if checked:
-        lines.append(f'OI 缺資料 {counts["OI缺資料"]}｜OI 下降 {counts["OI下降"]}｜費率缺資料 {counts["費率缺資料"]}')
+    # 已移除「嚴格版未過關前三」與 OI／費率缺資料統計行（2026-12-10 使用者要求）：
+    # 每小時狀態只保留候選／觀察摘要，不再顯示拒絕原因統計。
+    # rejection_counts 仍由 worker.py 收集，僅不再顯示。
+    lines = []
     if maximum <= 0:
         return '\n'.join(lines), []
     fresh = [
