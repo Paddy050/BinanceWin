@@ -500,6 +500,25 @@ def tw_time(iso):
 def fmt_price(v):
     return f'{v:,.2f}' if abs(v)>=10 else f'{v:,.5f}'.rstrip('0').rstrip('.')
 
+def _strong_alert_due(last_sent, now_ts, cooldown_min=None):
+    """強訊號是否到了該發 Telegram 的時候（純函式，可單獨測試）。
+
+    2026-12-11 即時通知修正：第一次通知（last_sent 為 None／無法解析）
+    永遠不被冷卻擋住；只有「上次已成功發送且未滿冷卻期」才擋。
+    冷卻預設沿用 ALERT_COOLDOWN_MIN（120 分鐘），只防同一幣種＋方向
+    短時間重複洗版，不改變評分、門檻與通知文案。
+    """
+    if cooldown_min is None:
+        cooldown_min = ALERT_COOLDOWN_MIN
+    if last_sent is None:
+        return True
+    try:
+        last_ts = float(last_sent)
+    except (TypeError, ValueError):
+        return True
+    return now_ts - last_ts >= cooldown_min * 60
+
+
 def notify(venue,symbol,row):
     """Only first appearance, material score rise, upgrade, direction change or expired cooldown.
     Update state only after Telegram confirms success; scans continue every 15 minutes.
@@ -741,12 +760,20 @@ def scan_once():
     for symbol,r in sorted(ranked,key=lambda x:(x[1]['score'],x[1]['adx'],x[1]['volume']),reverse=True)[:3]:
         try:
             key='v53_alert_'+venue+symbol+r['direction']; last=get_state(key)
-            if last and time.time()-float(last)<ALERT_COOLDOWN_MIN*60:continue
+            if not _strong_alert_due(last, time.time()):continue
             if in_event_blackout(datetime.now(timezone.utc)):continue
-            if not queue_tracking(venue,symbol,r):continue
             telegram(f"🎯 BinanceWin V5.5｜{symbol} {r['direction']} {r['score']}分\n進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}\nADX {r['adx']:.1f}｜放量 {r['volume']:.2f}×｜OI {r['oi']:+.1%}｜費率 {r['funding']:.4%}\n狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}\n僅供研究，不自動下單")
             set_state(key,time.time());stats['sent']+=1
         except Exception:LOG.warning('alert failed %s',symbol)
+        # 2026-12-11 即時通知修正：追蹤佇列與通知脫鉤。舊寫法在這裡
+        # 用 queue_tracking() 的回傳值擋 Telegram——同一幣種已有
+        # WAIT／OPEN 追蹤列時直接 continue，最長可擋 24 小時（OPEN
+        # 到期），強訊號明明出現了卻收不到通知。現在通知只看冷卻
+        # 與事件封鎖，佇列失敗只寫 warning，不影響通知；追蹤仍照
+        # 原規則每幣種同時只追一筆。
+        try:
+            queue_tracking(venue,symbol,r)
+        except Exception:LOG.warning('tracking queue failed %s',symbol)
     stats['rejection_counts']=dict(diagnostics_counts)
     stats['scan_completed']=time.time()
     LOG.info('Scan complete: %s',json.dumps({k:v for k,v in stats.items() if k!='watch_rows'},ensure_ascii=False))

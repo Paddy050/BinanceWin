@@ -442,7 +442,6 @@ def market_loop(db,send):
                                     if explosive_cooldown_ok(db, sym, _bar["t"]) and explosive_daily_ok(db, sym, _bar["t"]):
                                         _trig = check_explosive_trigger(_bars, _idx)
                                         if _trig:
-                                            record_explosive(db, sym, _trig)
                                             try:
                                                 with db_open(db) as _c:
                                                     log_explosive_stage1(_c, "Binance", sym, _trig)
@@ -453,6 +452,13 @@ def market_loop(db,send):
                                             send(f"🌋 爆發異動｜觀察中｜{sym}｜1m 收 {_trig['price']:g}｜突破 {_trig['breakout_level']:g}\n"
                                                  f"成交額 {_trig['quote']:,.0f} U（{_trig['rvol']:.1f}×）｜24h {_chg_txt}\n"
                                                  f"僅觀察，不是進場訊號；先看回踩。")
+                                            # 2026-12-11 即時通知修正：冷卻／每日上限只在
+                                            # Telegram 成功發出後才登記。舊寫法先登記再
+                                            # 發送，發送失敗（網路錯誤）也會消耗 60 分鐘
+                                            # 冷卻與每日 2 次額度，該次觸發就永遠收不到
+                                            # 通知。發送失敗時外層 except 會記 warning，
+                                            # 不登記冷卻，下一根 K 線仍有機會重發。
+                                            record_explosive(db, sym, _trig)
                                             expl_state[sym] = {"trigger": _trig, "start_idx": _idx + 1}
                                 else:
                                     _res = check_explosive_pullback(_bars, _state["trigger"], _state["start_idx"])

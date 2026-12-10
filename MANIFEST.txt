@@ -1,17 +1,11 @@
-BinanceWin 雷達優化 2026-12-11 推送檔案清單
-基底：main，head cddde2d2494e76bc08b0663954d3e3df169f75d9
-來源目錄：~/workspace/binancewin-radar-optimize/
-只推送以下 12 個有變動／新增的檔案（其餘檔案與 main 相同，不推送）：
+BinanceWin 雷達即時 Telegram 通知 2026-12-11 推送檔案清單
+基底：main，head de1908ff5e54e01f558a10a92049ba7677fd5e6d
+來源目錄：~/workspace/binancewin-radar-notify/
+只推送以下 6 個有變動／新增的檔案（其餘檔案與 main 相同，不推送）：
 
 worker.py
 radar56.py
-signal_log.py
-explosive_radar.py
-test_radar_optimize.py
-scripts/validate_factors.py
-FACTOR_VALIDATION.md
-README_signal_log.md
-explosive_spec.md
+test_radar_notify.py
 README.md
 RELEASE_NOTES.md
 MANIFEST.txt

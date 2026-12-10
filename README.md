@@ -1,3 +1,9 @@
+## 2026-12-11 更新（雷達訊號即時 Telegram 通知）
+
+- 強訊號通知與追蹤佇列脫鉤：舊寫法在 `scan_once()` 用 `queue_tracking()` 的回傳值擋 Telegram，同一幣種已有 WAIT／OPEN 追蹤列時直接跳過通知，最長可擋 24 小時；現在通知只看 120 分鐘冷卻與事件封鎖，發完才寫狀態，佇列失敗不影響通知。新增純函式 `_strong_alert_due()`，第一次通知永遠不被冷卻擋住。
+- 爆發 Stage 1 冷卻只在 Telegram 成功發出後才登記：舊寫法先登記冷卻再發送，發送失敗也會消耗 60 分鐘冷卻與每日 2 次額度；現在先發送、成功後才登記。
+- 候選／觀察訊號維持每小時 digest，不升級為強訊號；爆發 Stage 2 仍只記錄不發送。評分、門檻、權重、通知文案全部不變。詳見 `RELEASE_NOTES.md`。基底版本：main，head de1908ff5e54e01f558a10a92049ba7677fd5e6d（2026-12-11 雷達優化三階段）。
+
 ## 2026-12-11 更新（雷達優化，三階段一次做完）
 
 - 數據補齊：`signal_features` 新增 `oi_change_24h`（24h OI 變化）、`funding_pctile_7d`（7 天資金費分位）、`cvd_proxy`（K 線量價代理，不是真正的 taker CVD）、`rvol`／`change_24h`（爆發通道）；`macd_4h` 改由 `worker.evaluate()` 回傳，不再是 NULL。既有資料庫由 `init_signal_log()` 用 `ALTER TABLE` 補欄位，舊列不受影響。缺資料存 NULL，絕不造假。評分、90 / 80 / 70 門檻、權重全部不變。
