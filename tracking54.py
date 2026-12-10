@@ -1,5 +1,6 @@
 """Independent forward paper tracking, using closed one-minute bars; no orders."""
 import json, sqlite3, time, sys
+from signal_log import update_outcome
 
 def w():
     return sys.modules['__main__'] if hasattr(sys.modules['__main__'],'DB') else sys.modules['worker']
@@ -49,7 +50,16 @@ def track_active():
                 notice=f'📍 BinanceWin V5.4｜{symbol} {r["direction"]}\n{label}'
                 if entry is not None:notice+=f'｜進場 {entry:.6g}'
                 if net is not None:notice+=f'\n估計報酬 {net:+.2f}%｜{rr:+.2f}R（未含資金費）\n完整持倉分鐘 MFE {mfe:.2f}%｜MAE {mae:.2f}%'
-            with sqlite3.connect(mod.DB) as c:c.execute('UPDATE tracking54 SET state=?,entry=?,stop=?,target=?,last_ms=?,mfe=?,mae=?,net=?,r=?,notice=COALESCE(?,notice) WHERE venue=? AND symbol=? AND t=?',(state,entry,stop,target,last,mfe,mae,net,rr,notice,venue,symbol,t))
+            with sqlite3.connect(mod.DB) as c:
+                c.execute('UPDATE tracking54 SET state=?,entry=?,stop=?,target=?,last_ms=?,mfe=?,mae=?,net=?,r=?,notice=COALESCE(?,notice) WHERE venue=? AND symbol=? AND t=?',(state,entry,stop,target,last,mfe,mae,net,rr,notice,venue,symbol,t))
+                # --- signal_features：追蹤結算時補結果，mfe/mae 只有這裡才有 ---
+                if state not in ('WAIT', 'OPEN'):
+                    try:
+                        update_outcome(c, venue, symbol, t, r.get('mode'), r.get('grade'),
+                                       state, net_pct=net, r_multiple=rr,
+                                       mfe=mfe, mae=mae, exit_ms=last)
+                    except Exception:
+                        mod.LOG.warning('signal_features outcome update failed %s', symbol)
         except Exception:mod.LOG.exception('Tracking %s failed',symbol)
     with sqlite3.connect(mod.DB) as c: notices=c.execute('SELECT venue,symbol,t,notice FROM tracking54 WHERE notice IS NOT NULL').fetchall()
     for venue,symbol,t,notice in notices:

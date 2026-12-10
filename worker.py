@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import shutil
 from collections import Counter
 from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KEY
+from signal_log import init_signal_log, log_signal, update_outcome
 
 import requests
 import numpy as np
@@ -584,7 +585,22 @@ def settle53(venue,symbol,d):
     with sqlite3.connect(DB) as c:
         for mode,ex,t,payload in c.execute('SELECT mode,exit_mode,t,payload FROM v53 WHERE venue=? AND symbol=? AND outcome IS NULL',(venue,symbol)).fetchall():
             result=simulate(json.loads(payload),d,FEE_BPS+SLIPPAGE_BPS,ex)
-            if result:c.execute('UPDATE v53 SET outcome=?,net=?,r=?,exit_ms=? WHERE venue=? AND symbol=? AND mode=? AND exit_mode=? AND t=?',(result['outcome'],result.get('net_pct'),result.get('r'),result.get('exit_ms'),venue,symbol,mode,ex,t))
+            if result:
+                c.execute('UPDATE v53 SET outcome=?,net=?,r=?,exit_ms=? WHERE venue=? AND symbol=? AND mode=? AND exit_mode=? AND t=?',(result['outcome'],result.get('net_pct'),result.get('r'),result.get('exit_ms'),venue,symbol,mode,ex,t))
+                # --- signal_features：只用 fixed 出場寫結算結果 ---
+                if ex == 'fixed':
+                    try:
+                        grade = json.loads(payload).get('grade')
+                        outcome = result['outcome']
+                        if outcome == '24H':
+                            outcome = 'TIME'
+                        update_outcome(c, venue, symbol, t, mode, grade,
+                                       outcome,
+                                       net_pct=result.get('net_pct'),
+                                       r_multiple=result.get('r'),
+                                       exit_ms=result.get('exit_ms'))
+                    except Exception:
+                        LOG.warning('signal_features outcome update failed %s', symbol)
 
 def scan_once():
     init53(); init_tracking(); notes=[];venue=None
@@ -647,6 +663,13 @@ def scan_once():
                         if r['grade']!='強訊號' and ex!='fixed':continue
                         if c.execute('SELECT 1 FROM v53 WHERE venue=? AND symbol=? AND mode=? AND exit_mode=? AND grade=? AND outcome IS NULL',(venue,symbol,r['mode'],ex,r['grade'])).fetchone():continue
                         c.execute('INSERT OR IGNORE INTO v53 VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)',(venue,symbol,r['mode'],ex,r['t'],r['grade'],json.dumps(r,default=float)))
+                # --- signal_features：只記一次（每個 mode 一列） ---
+                try:
+                    with sqlite3.connect(DB) as c:
+                        log_signal(c, venue, symbol, r, btc,
+                                   stats.get('regime'), spread_bps=None)
+                except Exception:
+                    LOG.warning('signal_features log failed %s', symbol)
         except Exception as e:stats['errors']+=1;LOG.warning('scan %s: %s',symbol,e)
     for symbol,r in sorted(ranked,key=lambda x:(x[1]['score'],x[1]['adx'],x[1]['volume']),reverse=True)[:3]:
         try:
@@ -754,6 +777,7 @@ def main():
     init_db()
     init53()
     init_tracking()
+    init_signal_log(sqlite3.connect(DB, timeout=30))
     LOG.info('DB_PATH=%s persistent_mount_check=%s',DB,DB.parent == Path('/data'))
     if os.getenv('TEST_TELEGRAM', '0') == '1':
         telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')

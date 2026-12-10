@@ -1,3 +1,9 @@
+## 2026-12-10 更新
+
+- 新增 `signal_features` 訊號特徵記錄表（`signal_log.py`）：每次訊號把 ADX、RSI、KDJ、MACD、放量、ATR%、回踩、OI 變化、資金費率、BTC 方向、市場環境、進場／停損／停利攤平成欄位，缺資料存 NULL，結算時再把 TP / SL / TIME、net%、R、MFE / MAE 補回。只加記錄，不改評分、門檻或通知。
+- 新增爆發型異動通道（`explosive.py`，影子／觀察模式）：獨立模組與說明文件，尚未接入 `worker.py` 或 `radar56.py`，不發進場通知。IOTX 2026-12-08／09 單一事件回測見 `backtest_iotx.md`（n=1，不能推論期望值）。
+- 詳見 `RELEASE_NOTES.md`。基底版本：main，head 6973fd63585209906d75c767819b32b59c812ece（2026-12-09T15:04:11Z）。
+
 # BinanceWin V5.4 精準進場追蹤研究版
 1. 先備份 GitHub V5.3 與 SQLite。解壓 ZIP，將根目錄檔案上傳原 GitHub main，覆蓋同名檔案並新增 tracking54.py。Railway Start Command 保持 python worker.py。
 2. 原 Telegram 變數、ONCE=0、TOP_N=30 保留。若已有 Volume，沿用 DB_PATH；沒有 Volume 時先取回舊資料庫，再掛載 /data 並設定 DB_PATH=/data/scanner.sqlite3、BACKUP_DIR=/data/backups。無法取回舊檔就不能保證歷史保留。備份不是異地備份。
