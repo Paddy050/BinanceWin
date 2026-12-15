@@ -32,6 +32,9 @@ __all__ = [
     "log_signal",
     "update_outcome",
     "feature_summary",
+    "health_check",
+    "shadow_expected_r",
+    "regime_label",
 ]
 
 # 終端結果：寫入後就不再被覆寫（先到先贏）。
@@ -83,9 +86,146 @@ CREATE TABLE IF NOT EXISTS signal_features (
     mae REAL,
     exit_ms INTEGER,
     created_utc TEXT,
+    missing_features TEXT,
+    feature_ages TEXT,
+    regime_label TEXT,
+    adx_bucket TEXT,
+    atr_pctile REAL,
+    atr_bucket TEXT,
+    stop_atr_mult REAL,
+    target_r REAL,
+    shadow_expected_r REAL,
+    shadow_confidence TEXT,
     PRIMARY KEY (venue, symbol, t, mode, grade)
 )
 """
+
+# ---------------------------------------------------------------------------
+# 影子預期 R 校準表（2026-12-16 第一階段，純記錄、不進評分、不發通知）
+#
+# 來源：離線驗證數據 signals.csv，balanced mode 去重後 10,632 筆已結算
+# 訊號（29 個標的，2026-09-17 至 2026-12-09 UTC）。結果定義：下一根
+# 15m 開盤進場、止損優先、24h 到期；net_pct 含 16 bps 來回手續費＋
+# 滑價，資金費成本未計（結果偏樂觀）。
+#
+# 方法：依市場狀態（regime：多頭／空頭／震盪，來自 BTC 方向）× 現行
+# score 分箱，計算每箱的平均 R（r_mult），再用收縮估計往該狀態的
+# 整體平均 R 拉：shrunk = (n*箱平均 + 50*狀態平均) / (n+50)。
+# 下表存的是收縮後的期望 R 與該箱樣本數 n。
+#
+# 注意：這是全樣本（in-sample）查表，只用來影子記錄、供日後用真實
+# 訊號重新驗證，絕不代表樣本外表現。離線驗證已證明單一切分數字
+# 不穩定（score 前 20% 在較早 fold 為 -0.311R），所以本表嚴禁
+# 用於強訊號判定、門檻調整或倉位決定。樣本數 < 200 的分箱標記
+# 低信心（low），其餘標記 ok。
+# ---------------------------------------------------------------------------
+_SHADOW_CALIBRATION = {
+    # regime: {score_bin: (shrunk_expected_r, n)}
+    "多頭": {
+        "lt75": (-0.2874, 485),
+        "75_84": (-0.2187, 720),
+        "85_89": (-0.2434, 722),
+        "90_99": (0.0, 90),
+        "100": (-0.1355, 449),
+    },
+    "空頭": {
+        "lt75": (0.0209, 293),
+        "75_84": (-0.0111, 589),
+        "85_89": (0.0367, 618),
+        "90_99": (0.099, 112),
+        "100": (-0.0877, 539),
+    },
+    "震盪": {
+        "lt75": (-0.1411, 1243),
+        "75_84": (-0.1388, 1799),
+        "85_89": (-0.2111, 2189),
+        "90_99": (0.0903, 151),
+        "100": (0.0459, 633),
+    },
+    # 狀態未知或缺資料時的整體對照（全樣本 10,632 筆）
+    "_all": {
+        "lt75": (-0.1534, 2021),
+        "75_84": (-0.1332, 3108),
+        "85_89": (-0.1745, 3529),
+        "90_99": (0.113, 353),
+        "100": (-0.0458, 1621),
+    },
+}
+
+# 樣本數低於此值的分箱標記低信心。
+_SHADOW_LOW_CONFIDENCE_N = 200
+
+
+def _score_bin(score):
+    """把現行 score 分箱（與離線校準表一致）；score 缺失回傳 None。"""
+    value = _finite_float(score)
+    if value is None:
+        return None
+    if value < 75:
+        return "lt75"
+    if value < 85:
+        return "75_84"
+    if value < 90:
+        return "85_89"
+    if value < 100:
+        return "90_99"
+    return "100"
+
+
+def shadow_expected_r(score, regime):
+    """影子預期 R：依 regime × score 分箱查校準表。
+
+    回傳 (expected_r, confidence)：
+    - expected_r：收縮後的歷史平均 R；score 缺失時回傳 (None, 'low')。
+    - confidence：該箱樣本數 >= 200 為 'ok'，否則 'low'。
+    regime 不在表中（未知／缺資料）時用整體對照表並標記 'low'。
+    純記錄用途，呼叫端不得用它改變訊號判定。
+    """
+    sbin = _score_bin(score)
+    if sbin is None:
+        return None, "low"
+    table = _SHADOW_CALIBRATION.get(regime)
+    fallback = table is None
+    if fallback:
+        table = _SHADOW_CALIBRATION["_all"]
+    expected, n = table[sbin]
+    confidence = "ok" if (n >= _SHADOW_LOW_CONFIDENCE_N and not fallback) else "low"
+    return expected, confidence
+
+
+def _adx_bucket(adx):
+    """ADX 區間標籤：<20 弱、20-25 中、>=25 強；缺資料回傳 'na'。"""
+    value = _finite_float(adx)
+    if value is None:
+        return "na"
+    if value < 20:
+        return "adx_lt20"
+    if value < 25:
+        return "adx_20_25"
+    return "adx_ge25"
+
+
+def _atr_bucket(atr_pctile):
+    """ATR 百分位區間標籤（0~1）；缺資料回傳 'na'。"""
+    value = _finite_float(atr_pctile)
+    if value is None:
+        return "na"
+    if value < 0.33:
+        return "atr_low"
+    if value < 0.67:
+        return "atr_mid"
+    return "atr_high"
+
+
+def regime_label(btc_direction, adx, atr_pctile):
+    """組合市場狀態標籤：BTC 趨勢 × ADX 區間 × ATR 百分位區間。
+
+    只記錄不篩選。回傳例如 '空頭|adx_ge25|atr_high'；
+    BTC 方向缺資料時第一段為 '未知'。
+    """
+    btc = _finite_int(btc_direction)
+    trend = {1: "多頭", -1: "空頭", 0: "震盪"}.get(btc, "未知")
+    return f"{trend}|{_adx_bucket(adx)}|{_atr_bucket(atr_pctile)}"
 
 
 def _finite_float(value):
@@ -130,6 +270,18 @@ _NEW_COLUMNS = (
     ("cvd_proxy", "REAL"),
     ("rvol", "REAL"),
     ("change_24h", "REAL"),
+    # 2026-12-16 影子精進第一階段：數據品質、狀態標籤、止損距離、
+    # 影子預期 R。全部只記錄，不影響評分、門檻與通知。
+    ("missing_features", "TEXT"),
+    ("feature_ages", "TEXT"),
+    ("regime_label", "TEXT"),
+    ("adx_bucket", "TEXT"),
+    ("atr_pctile", "REAL"),
+    ("atr_bucket", "TEXT"),
+    ("stop_atr_mult", "REAL"),
+    ("target_r", "REAL"),
+    ("shadow_expected_r", "REAL"),
+    ("shadow_confidence", "TEXT"),
 )
 
 
@@ -207,6 +359,60 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
     # 這裡直接取用；舊版 r 沒有該欄位時仍存 NULL，不用 1h 的值假裝。
     macd_4h = _finite_float(r.get("macd_4h", r.get("macd4")))
 
+    # --- 影子精進第一階段（2026-12-16）：全部只記錄 ---
+    # 止損距離（ATR 倍數）與目標 R：查「止損距離分布吃優勢」用。
+    stop_value = _finite_float(r.get("stop"))
+    target_value = _finite_float(r.get("target"))
+    stop_atr_mult = None
+    target_r = None
+    if price is not None and stop_value is not None:
+        risk = abs(price - stop_value)
+        if atr is not None and atr > 0:
+            stop_atr_mult = risk / atr
+            if not math.isfinite(stop_atr_mult):
+                stop_atr_mult = None
+        if target_value is not None and risk > 0:
+            target_r = abs(target_value - price) / risk
+            if not math.isfinite(target_r):
+                target_r = None
+
+    # 市場狀態標籤：BTC 趨勢 × ADX 區間 × ATR 百分位區間，只記錄不篩選。
+    # atr_pctile 由 worker 以該標的近期 15m ATR 分布計算後放進 r；
+    # 沒有就存 NULL、標籤段為 'na'。
+    atr_pctile = _finite_float(r.get("atr_pctile"))
+    label = regime_label(btc_direction, r.get("adx"), atr_pctile)
+
+    # 影子預期 R：查分狀態校準表，只寫入本表，不發通知、不改判定。
+    shadow_r, shadow_conf = shadow_expected_r(r.get("score"), regime)
+
+    # 數據品質：缺值明確標記（值本身仍存 NULL，絕不存 0 假裝有資料）。
+    feature_values = {
+        "oi_change": _finite_float(r.get("oi")),
+        "oi_change_24h": _finite_float(r.get("oi_change_24h")),
+        "funding_rate": _finite_float(r.get("funding")),
+        "funding_pctile_7d": _finite_float(r.get("funding_pctile_7d")),
+        "cvd_proxy": _finite_float(r.get("cvd_proxy")),
+        "macd_4h": macd_4h,
+        "rvol": _finite_float(r.get("rvol")),
+        "change_24h": _finite_float(r.get("change_24h")),
+        "spread_bps": _finite_float(spread_bps),
+        "btc_direction": _finite_int(btc_direction),
+        "atr_pctile": atr_pctile,
+    }
+    missing = [name for name, value in feature_values.items() if value is None]
+
+    # 數據新鮮度：各特徵的資料延遲秒數（有來源時間才記，缺就缺）。
+    # candle_age_s 以訊號 K 線 close 時間 t 與寫入當下計算；
+    # oi_age_s / funding_age_s 由 worker 的 derivatives() 提供。
+    ages = {}
+    candle_age_s = (time.time() * 1000 - t) / 1000.0
+    if math.isfinite(candle_age_s) and candle_age_s >= 0:
+        ages["candle_age_s"] = round(candle_age_s, 1)
+    for key in ("oi_age_s", "funding_age_s"):
+        age = _finite_float(r.get(key))
+        if age is not None and age >= 0:
+            ages[key] = round(age, 1)
+
     # 具名欄位寫入：既有資料庫經 ALTER TABLE 補欄位後，欄位順序與
     # 新建表不同，位置寫入會錯欄；具名寫入不受欄位順序影響。
     row = {
@@ -252,6 +458,16 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
         "mae": None,
         "exit_ms": None,
         "created_utc": _utc_now_iso(),
+        "missing_features": json.dumps(missing, ensure_ascii=False),
+        "feature_ages": json.dumps(ages, ensure_ascii=False),
+        "regime_label": label,
+        "adx_bucket": _adx_bucket(r.get("adx")),
+        "atr_pctile": atr_pctile,
+        "atr_bucket": _atr_bucket(atr_pctile),
+        "stop_atr_mult": stop_atr_mult,
+        "target_r": target_r,
+        "shadow_expected_r": shadow_r,
+        "shadow_confidence": shadow_conf,
     }
     columns = ", ".join(row.keys())
     placeholders = ", ".join("?" * len(row))
@@ -414,3 +630,56 @@ def feature_summary(conn):
             "terminal_outcome": 0,
         }
     return summary
+
+
+def health_check(conn, now_ms=None):
+    """signal_features 累積健康檢查（重啟後驗證累積有恢復用）。
+
+    回傳 dict：
+        total            總筆數
+        last_created_utc 最後寫入時間（created_utc 最大值，ISO 字串或 None）
+        last_signal_t    最後一筆訊號 K 線時間 t（毫秒或 None）
+        rows_last_hour   過去 1 小時寫入筆數（依 created_utc）
+        rows_last_24h    過去 24 小時寫入筆數
+        missing_oi       OI 缺資料筆數（oi_change IS NULL）
+        missing_funding  資金費率缺資料筆數
+
+    表不存在或查詢失敗時回傳全 0／None，不拋錯，健康檢查不能拖垮 worker。
+    """
+    result = {
+        "total": 0,
+        "last_created_utc": None,
+        "last_signal_t": None,
+        "rows_last_hour": 0,
+        "rows_last_24h": 0,
+        "missing_oi": 0,
+        "missing_funding": 0,
+    }
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*), MAX(created_utc), MAX(t) FROM signal_features"
+        ).fetchone()
+        result["total"] = int(row[0] or 0)
+        result["last_created_utc"] = row[1]
+        result["last_signal_t"] = row[2]
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        hour_ago = time.strftime(
+            "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime((now_ms - 3600_000) / 1000))
+        day_ago = time.strftime(
+            "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime((now_ms - 86_400_000) / 1000))
+        result["rows_last_hour"] = int(conn.execute(
+            "SELECT COUNT(*) FROM signal_features WHERE created_utc >= ?",
+            (hour_ago,)).fetchone()[0] or 0)
+        result["rows_last_24h"] = int(conn.execute(
+            "SELECT COUNT(*) FROM signal_features WHERE created_utc >= ?",
+            (day_ago,)).fetchone()[0] or 0)
+        result["missing_oi"] = int(conn.execute(
+            "SELECT COUNT(*) FROM signal_features WHERE oi_change IS NULL"
+        ).fetchone()[0] or 0)
+        result["missing_funding"] = int(conn.execute(
+            "SELECT COUNT(*) FROM signal_features WHERE funding_rate IS NULL"
+        ).fetchone()[0] or 0)
+    except sqlite3.OperationalError:
+        return result
+    return result

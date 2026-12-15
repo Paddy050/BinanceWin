@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import shutil
 from collections import Counter
 from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KEY
-from signal_log import init_signal_log, log_signal, update_outcome
+from signal_log import health_check, init_signal_log, log_signal, update_outcome
 
 import requests
 import numpy as np
@@ -637,8 +637,13 @@ def derivatives(venue,symbol,t):
     funding_pctile_7d：當前資金費率在過去 7 天 funding53 紀錄裡的
         分位（0~1）；歷史樣本 < 10 筆就回傳 None（分位不可信）。
     任何一項拿不到都回傳 None，不影響評分與門檻，只影響記錄。
+
+    2026-12-16 影子精進：多回傳 ages dict（oi_age_s / funding_age_s，
+    資料時間與現在的延遲秒數），供 signal_features 記錄數據新鮮度；
+    拿不到時間就缺該鍵，不造假。
     """
     oi=funding=oi_24h=funding_pctile=None
+    ages={}
     try:
         if venue=='OKX':
             x=okx_get('/api/v5/public/open-interest',{'instType':'SWAP','instId':symbol})[0]; value=float(x['oi']); stamp=int(x['ts'])
@@ -650,6 +655,7 @@ def derivatives(venue,symbol,t):
             old24=c.execute('SELECT oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY ABS(t-?) LIMIT 1',(venue,symbol,stamp-90000000,stamp-82800000,stamp-86400000)).fetchone()
         if old and old[0]>0:oi=value/old[0]-1
         if old24 and old24[0]>0:oi_24h=value/old24[0]-1
+        ages['oi_age_s']=max(0.0,(time.time()*1000-stamp)/1000.0)
     except Exception: LOG.warning('OI unavailable %s',symbol)
     try:
         if venue=='OKX':funding=float(okx_get('/api/v5/public/funding-rate',{'instId':symbol})[0]['fundingRate'])
@@ -659,8 +665,9 @@ def derivatives(venue,symbol,t):
             c.execute('INSERT OR IGNORE INTO funding53 VALUES(?,?,?,?)',(venue,symbol,stamp,funding))
             history=[row[0] for row in c.execute('SELECT rate FROM funding53 WHERE venue=? AND symbol=? AND t>=? ORDER BY t',(venue,symbol,stamp-7*86400000)).fetchall()]
         funding_pctile = funding_percentile(history, funding)
+        ages['funding_age_s']=max(0.0,(time.time()*1000-stamp)/1000.0)
     except Exception:LOG.warning('Funding unavailable %s',symbol)
-    return oi,funding,oi_24h,funding_pctile
+    return oi,funding,oi_24h,funding_pctile,ages
 
 def settle53(venue,symbol,d):
     with sqlite3.connect(DB) as c:
@@ -713,7 +720,15 @@ def scan_once():
             if min(map(len,(d,h,f,m)))<40 or time.time()*1000-int(d.iloc[-1].close_ms)>MAX_CANDLE_AGE_MIN*60000:raise MarketError('stale/short history')
             stats['successful']+=1; equity=symbol.split('-')[0] in EQUITY_SYMBOLS
             if equity and symbol not in VERIFIED_EQUITY_CONTRACTS:continue
-            oi,fr,oi_24h,funding_pctile=derivatives(venue,symbol,int(d.iloc[-1].close_ms))
+            oi,fr,oi_24h,funding_pctile,deriv_ages=derivatives(venue,symbol,int(d.iloc[-1].close_ms))
+            # 2026-12-16 影子精進：ATR 百分位（該標的近 220 根 15m 的
+            # ATR14 分布中，最新一根的百分位 0~1），只記錄不篩選。
+            try:
+                _pc=d.close.shift()
+                _tr=pd.concat([d.high-d.low,(d.high-_pc).abs(),(d.low-_pc).abs()],axis=1).max(axis=1)
+                _atr=_tr.rolling(14).mean().dropna()
+                atr_pctile=float((_atr<=_atr.iloc[-1]).mean()) if len(_atr)>=30 else None
+            except Exception: atr_pctile=None
             diagnostics={}
             rows=assess(__import__("sys").modules[__name__],d,h,f,m,btc,oi,fr,equity,diagnostics=diagnostics)
             stats['diagnosed']+=1
@@ -741,6 +756,11 @@ def scan_once():
                 # 缺資料時是 None，log_signal 會存 NULL，絕不造假。
                 r['oi_change_24h'] = oi_24h
                 r['funding_pctile_7d'] = funding_pctile
+                # 2026-12-16 影子精進：數據新鮮度與 ATR 百分位只記錄，
+                # 不進評分、不改門檻、不影響通知。
+                r['oi_age_s'] = deriv_ages.get('oi_age_s')
+                r['funding_age_s'] = deriv_ages.get('funding_age_s')
+                r['atr_pctile'] = atr_pctile
                 if r['mode']=='strict':
                     if r['grade']=='強訊號':stats['candidates']+=1;ranked.append((symbol,r))
                     else:stats['watch']+=1
@@ -872,6 +892,12 @@ def main():
     init53()
     init_tracking()
     init_signal_log(sqlite3.connect(DB, timeout=30))
+    # 2026-12-16 影子精進：啟動時記錄 signal_features 健康檢查，
+    # 重啟後看這行 log 就知道累積有沒有恢復（只寫 log，不發通知）。
+    try:
+        with sqlite3.connect(DB, timeout=30) as _hc:
+            LOG.info('signal_features health (startup): %s', health_check(_hc))
+    except Exception: LOG.warning('signal_features health check failed at startup')
     LOG.info('DB_PATH=%s persistent_mount_check=%s',DB,DB.parent == Path('/data'))
     if os.getenv('TEST_TELEGRAM', '0') == '1':
         telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
@@ -929,6 +955,12 @@ def main():
         # Heartbeat on UTC hour, rather than 3600s after container boot.
         hour = int(time.time() // 3600)
         if get_state('last_heartbeat_hour') != str(hour):
+            # 每小時記錄 signal_features 累積健康度（只寫 log，不發通知），
+            # 驗證方式：看 Railway Logs 的 'signal_features health (hourly)'。
+            try:
+                with sqlite3.connect(DB, timeout=30) as _hc:
+                    LOG.info('signal_features health (hourly): %s', health_check(_hc))
+            except Exception: LOG.warning('signal_features health check failed (hourly)')
             try:
                 send_hourly_status(last_stats, last_error)
                 set_state('last_heartbeat_hour', hour)
