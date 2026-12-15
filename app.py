@@ -9,7 +9,8 @@ import requests
 import streamlit as st
 
 BASE = 'https://fapi.binance.com'
-DB = Path(__file__).with_name('scanner.sqlite3')
+from db_path import resolve_db_path
+DB, DB_SOURCE = resolve_db_path()
 TIMEOUT = 12
 
 st.set_page_config(page_title='合約雷達｜手機選幣', page_icon='📈', layout='wide', initial_sidebar_state='collapsed')

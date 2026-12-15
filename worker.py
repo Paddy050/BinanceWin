@@ -12,6 +12,7 @@ import shutil
 from collections import Counter
 from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KEY
 from signal_log import health_check, init_signal_log, log_signal, update_outcome
+from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
 
 import requests
 import numpy as np
@@ -20,7 +21,9 @@ import pandas as pd
 LOG = logging.getLogger('binancewin')
 HTTP = requests.Session()
 HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.6'})
-DB = Path(os.getenv('DB_PATH', str(Path(__file__).with_name('scanner.sqlite3'))))
+# DB 路徑解析：DB_PATH env > /app/data（Railway Volume）> /app/scanner.sqlite3（暫存）。
+# 詳見 db_path.py；啟動遷移在 main() 的 ensure_db_ready。
+DB, DB_SOURCE = resolve_db_path()
 TIMEOUT = float(os.getenv('HTTP_TIMEOUT', '12'))
 TOP_N = max(1, min(100, int(os.getenv('TOP_N', '30'))))
 RETRIES = max(0, min(5, int(os.getenv('API_RETRIES', '2'))))
@@ -60,7 +63,7 @@ TZ = ZoneInfo('Asia/Taipei')
 ALERT_COOLDOWN_MIN = max(0, int(os.getenv('ALERT_COOLDOWN_MIN', '120')))
 SCORE_CHANGE_ALERT = max(1, int(os.getenv('SCORE_CHANGE_ALERT', '15')))
 DAILY_REPORT_HOUR = max(0, min(23, int(os.getenv('DAILY_REPORT_HOUR_TW', '21'))))
-BACKUP_DIR = Path(os.getenv('BACKUP_DIR', str(DB.parent / 'backups')))
+BACKUP_DIR = backup_dir_for(DB)
 BACKUP_KEEP_DAYS = max(1, int(os.getenv('BACKUP_KEEP_DAYS', '14')))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '5'))
 MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '1'))
@@ -888,6 +891,9 @@ def due_scan_slot(now):
 
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    # Volume 持久化：先確保 DB 目錄存在並在需要時把舊暫存 DB 遷移到
+    # /app/data，再 init。啟動 log 會印 DB_PATH 與 persistent_mount_check。
+    ensure_db_ready(DB, DB_SOURCE)
     init_db()
     init53()
     init_tracking()
@@ -898,7 +904,6 @@ def main():
         with sqlite3.connect(DB, timeout=30) as _hc:
             LOG.info('signal_features health (startup): %s', health_check(_hc))
     except Exception: LOG.warning('signal_features health check failed at startup')
-    LOG.info('DB_PATH=%s persistent_mount_check=%s',DB,DB.parent == Path('/data'))
     if os.getenv('TEST_TELEGRAM', '0') == '1':
         telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
         return

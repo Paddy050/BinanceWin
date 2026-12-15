@@ -205,7 +205,7 @@ GROUP BY split;
 吃的是 `signals.csv`。`signal_features` 可以直接匯出成同樣欄位對照的 CSV：
 
 ```bash
-sqlite3 /data/scanner.sqlite3 <<'SQL'
+sqlite3 /app/data/scanner.sqlite3 <<'SQL'
 .headers on
 .mode csv
 .output signal_features.csv
@@ -223,7 +223,7 @@ SQL
 
 注意：
 - 請對 SQLite **副本**下查詢，不要直接對 Railway 線上正在寫入的
-  `/data/scanner.sqlite3` 下長時間查詢；先備份再查。
+  `/app/data/scanner.sqlite3` 下長時間查詢；先備份再查。
 - `outcome` 為 NULL 的列是「還沒結算」，匯出時要保留，不要刪掉，
   校準時再用 `WHERE outcome IN ('TP','SL','TIME')` 過濾。
 - `spread_bps` 目前幾乎都是 NULL，這是預期的，
