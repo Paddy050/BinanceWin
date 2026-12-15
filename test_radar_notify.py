@@ -91,14 +91,18 @@ class TestWorkerScanOncePath(unittest.TestCase):
         self.assertNotIn("if not queue_tracking", self.src)
 
     def test_telegram_sent_before_queue_tracking_in_scan(self):
-        tg = self.scan_src.find('telegram(f"🎯')
+        # v2：強訊號訊息改由 strong_alert_message() 組裝，呼叫順序不變。
+        tg = self.scan_src.find('telegram(strong_alert_message(symbol, r))')
         self.assertGreater(tg, 0, "strong-signal telegram call missing in scan_once")
         qt = self.scan_src.find("queue_tracking(venue,symbol,r)")
         self.assertGreater(qt, 0, "queue_tracking call missing in scan_once")
         self.assertLess(tg, qt, "telegram must come before queue_tracking")
 
     def test_telegram_still_gated_by_cooldown_helper(self):
-        self.assertIn("_strong_alert_due(last, time.time())", self.scan_src)
+        # v2：冷卻改用 V2_STRONG_COOLDOWN_MIN（240 分鐘），仍走同一 helper。
+        self.assertIn(
+            "_strong_alert_due(last, time.time(), "
+            "cooldown_min=V2_STRONG_COOLDOWN_MIN)", self.scan_src)
 
     def test_cooldown_default_unchanged(self):
         self.assertIn("ALERT_COOLDOWN_MIN', '120'", self.src)
@@ -107,8 +111,11 @@ class TestWorkerScanOncePath(unittest.TestCase):
         self.assertIn("reverse=True)[:3]", self.scan_src)
 
     def test_strong_telegram_text_unchanged(self):
-        self.assertIn('telegram(f"🎯 BinanceWin V5.5｜', self.scan_src)
-        self.assertIn("僅供研究，不自動下單", self.scan_src)
+        # v2：訊息文字移到 strong_alert_message()，表頭與免責聲明不變，
+        # 並新增市場狀態／預期R／確認項數／空間一行（見 test_v2_gate）。
+        self.assertIn('telegram(strong_alert_message(symbol, r))', self.scan_src)
+        self.assertIn('f"🎯 BinanceWin V5.5｜', self.src)
+        self.assertIn("僅供研究，不自動下單", self.src)
 
     def test_notify_is_dead_code_documented(self):
         # notify()（v5）沒有任何呼叫點：強訊號實際走 scan_once 的

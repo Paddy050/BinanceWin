@@ -13,6 +13,14 @@ from collections import Counter
 from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KEY
 from signal_log import health_check, init_signal_log, log_signal, update_outcome
 from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
+# v2 主設定（2026-12-16 使用者授權）：既有強訊號之上再加五道門檻，
+# 未過關降級為觀察（記錄＋digest，不發即時強訊號）。設定與門檻
+# 定義集中在 v2_gate.py；既有評分門檻不放寬，強訊號只會變少。
+from v2_gate import (V2_STRONG_COOLDOWN_MIN, apply_v2_gate,
+                     auto_demote_state)
+# 一次性合併（2026-12-16）：把備份的 6 筆 signal_features 併入
+# Volume DB，旗標檔存在即跳過；見 merge_backup_once.py。
+from merge_backup_once import merge_backup_once
 
 import requests
 import numpy as np
@@ -522,6 +530,31 @@ def _strong_alert_due(last_sent, now_ts, cooldown_min=None):
     return now_ts - last_ts >= cooldown_min * 60
 
 
+def strong_alert_message(symbol, r):
+    """v2 強訊號 Telegram 訊息：附市場狀態、預期 R、衍生品確認
+    項數與前方空間，讓使用者一眼看到這筆為什麼強。
+
+    v2 明細由 v2_gate.apply_v2_gate 附在 r['v2']；沒有明細時
+    （例如舊路徑）只顯示原有欄位，不造假數字。
+    """
+    lines = [f"🎯 BinanceWin V5.5｜{symbol} {r['direction']} {r['score']}分",
+             f"進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}",
+             f"ADX {r['adx']:.1f}｜放量 {r['volume']:.2f}×｜OI {r['oi']:+.1%}｜費率 {r['funding']:.4%}"]
+    v2 = r.get('v2') or {}
+    if v2:
+        expected = v2.get('expected_r')
+        expected_text = f"{expected:+.2f}" if expected is not None else '—'
+        room = v2.get('room_r')
+        # room_r 為 None：前方無支撐／壓力，空間開放（v2 視為通過）。
+        room_text = f"{room:.1f}R" if room is not None else '開放'
+        lines.append(
+            f"市場狀態 {v2.get('regime_label', '—')}｜預期R {expected_text}"
+            f"｜衍生品確認 {v2.get('confirmations', 0)}/3｜空間 {room_text}")
+    lines.append(f"狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}")
+    lines.append('僅供研究，不自動下單')
+    return '\n'.join(lines)
+
+
 def notify(venue,symbol,row):
     """Only first appearance, material score rise, upgrade, direction change or expired cooldown.
     Update state only after Telegram confirms success; scans continue every 15 minutes.
@@ -700,7 +733,9 @@ def scan_once():
             symbols=probe();candles(name,symbols[0],'15m',60);venue=name;break
         except Exception:notes.append(name+' unavailable')
     stats=dict(venue=venue or 'NONE',attempted=0,successful=0,crypto_listed=0,equity_matched=0,equity_missing=EQUITY_SYMBOLS[:],equity_verified=0,equity_unverified=[],candidates=0,watch=0,sent=0,errors=0,notes=notes)
-    stats.update(watch_rows=[], rejection_counts={}, diagnosed=0)
+    stats.update(watch_rows=[], rejection_counts={}, diagnosed=0, v2_demoted=0)
+    # v2 自動降級狀態：每小時由 main() 檢查後寫入 state，這裡讀一次。
+    v2_auto_demoted = get_state('v2_auto_demote') == '1'
     if not venue:return stats
     diagnostics_counts=Counter()
     stats['crypto_listed']=len(symbols);extras=[]
@@ -735,9 +770,29 @@ def scan_once():
             diagnostics={}
             rows=assess(__import__("sys").modules[__name__],d,h,f,m,btc,oi,fr,equity,diagnostics=diagnostics)
             stats['diagnosed']+=1
+            # 新因子先附到每列（v2 門檻與後續記錄都要用）：24h OI 變化、
+            # 7 天資金費分位、數據新鮮度、ATR 百分位。缺資料時是 None，
+            # log_signal 會存 NULL，絕不造假。
+            for r in rows:
+                r['oi_change_24h'] = oi_24h
+                r['funding_pctile_7d'] = funding_pctile
+                r['oi_age_s'] = deriv_ages.get('oi_age_s')
+                r['funding_age_s'] = deriv_ages.get('funding_age_s')
+                r['atr_pctile'] = atr_pctile
+            # v2 主設定：既有強訊號再過五道門檻，未過關降級為觀察
+            # （仍記錄、進 digest，不發即時強訊號）。必須在 watch_rows
+            # 與 ranked 判定之前套用，降級原因會進 digest 的「未通過」。
+            candle_age_s=(time.time()*1000-int(d.iloc[-1].close_ms))/1000.0
+            stats['v2_demoted']+=apply_v2_gate(
+                rows, stats.get('regime'), btc, candle_age_s,
+                spread_bps=None, auto_demoted=v2_auto_demoted)
             # Count each reason at most once per analyzed symbol. These are overlapping counts.
             reasons=set(diagnostics.get('reasons',{'技術資料不足'}))
             strict=next((item for item in rows if item['mode']=='strict'),None)
+            if strict and strict.get('v2_demoted'):
+                # v2 降級原因進 digest 的「未通過」，讓使用者看得到
+                # 這筆為什麼從強訊號變觀察。
+                reasons.update(strict.get('v2_reasons', []))
             if strict:
                 reasons.update(failed_extended(strict['checks'],oi,fr,btc))
                 if strict['grade']!='強訊號':
@@ -754,16 +809,9 @@ def scan_once():
                 if fr is None or not np.isfinite(fr): reasons.add('費率缺資料')
             tally(diagnostics_counts,reasons)
             for r in rows:
-                # 新因子只記錄、不進評分：24h OI 變化與 7 天資金費分位
-                # 寫進 v53 payload 與 signal_features，供下次校準用。
-                # 缺資料時是 None，log_signal 會存 NULL，絕不造假。
-                r['oi_change_24h'] = oi_24h
-                r['funding_pctile_7d'] = funding_pctile
-                # 2026-12-16 影子精進：數據新鮮度與 ATR 百分位只記錄，
-                # 不進評分、不改門檻、不影響通知。
-                r['oi_age_s'] = deriv_ages.get('oi_age_s')
-                r['funding_age_s'] = deriv_ages.get('funding_age_s')
-                r['atr_pctile'] = atr_pctile
+                # 新因子（OI 24h、資金費分位、新鮮度、ATR 百分位）已在
+                # assess 後、v2 門檻前附到每列，這裡直接用於 v53 payload
+                # 與 signal_features 記錄。
                 if r['mode']=='strict':
                     if r['grade']=='強訊號':stats['candidates']+=1;ranked.append((symbol,r))
                     else:stats['watch']+=1
@@ -783,9 +831,11 @@ def scan_once():
     for symbol,r in sorted(ranked,key=lambda x:(x[1]['score'],x[1]['adx'],x[1]['volume']),reverse=True)[:3]:
         try:
             key='v53_alert_'+venue+symbol+r['direction']; last=get_state(key)
-            if not _strong_alert_due(last, time.time()):continue
+            # v2 冷卻：同一標的＋方向強訊號發出後 4 小時內不再發
+            # （沿用既有 state 冷卻機制，冷卻分鐘數改用 v2 常數）。
+            if not _strong_alert_due(last, time.time(), cooldown_min=V2_STRONG_COOLDOWN_MIN):continue
             if in_event_blackout(datetime.now(timezone.utc)):continue
-            telegram(f"🎯 BinanceWin V5.5｜{symbol} {r['direction']} {r['score']}分\n進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}\nADX {r['adx']:.1f}｜放量 {r['volume']:.2f}×｜OI {r['oi']:+.1%}｜費率 {r['funding']:.4%}\n狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}\n僅供研究，不自動下單")
+            telegram(strong_alert_message(symbol, r))
             set_state(key,time.time());stats['sent']+=1
         except Exception:LOG.warning('alert failed %s',symbol)
         # 2026-12-11 即時通知修正：追蹤佇列與通知脫鉤。舊寫法在這裡
@@ -885,6 +935,30 @@ def daily_report():
         lines.extend(x[2] for x in sorted(ranking,reverse=True)[:3]);lines.append('未結算 '+str(c.execute('SELECT COUNT(*) FROM v53 WHERE outcome IS NULL').fetchone()[0]))
     return '\n'.join(lines+[tracking_summary(),'排名僅供研究；非實盤績效。'])[:3900]
 
+def refresh_auto_demote():
+    """v2 自動降級檢查：滾動最近 50 筆已結算強訊號平均 R < 0 時
+    把強訊號降級為觀察，直到滾動平均回到 >= 0（或人工以環境變數
+    V2_AUTO_DEMOTE_ENABLED=0 關閉）。結果寫入 state 供 scan_once 讀，
+    啟動與每小時各檢查一次；檢查失敗不拖垮 worker（維持舊狀態）。
+    """
+    try:
+        with sqlite3.connect(DB, timeout=30) as c:
+            demoted, info = auto_demote_state(c)
+    except Exception:
+        LOG.warning('v2 auto-demote check failed; keeping previous state')
+        return
+    previous = get_state('v2_auto_demote')
+    set_state('v2_auto_demote', '1' if demoted else '0')
+    if demoted:
+        LOG.warning('AUTO_DEMOTE active: rolling strong avg R %+.3f (n=%d/%d); '
+                    'strong signals demoted to watch',
+                    info['avg_r'] or 0.0, info['n'], info['window'])
+    elif previous == '1':
+        LOG.info('AUTO_DEMOTE cleared: rolling strong avg R %s (n=%d)',
+                 f"{info['avg_r']:+.3f}" if info['avg_r'] is not None else 'n/a',
+                 info['n'])
+
+
 def due_scan_slot(now):
     """Most recent 15-minute boundary + offset, expressed as integer slot."""
     return int((now - SCAN_OFFSET) // 900)
@@ -898,12 +972,21 @@ def main():
     init53()
     init_tracking()
     init_signal_log(sqlite3.connect(DB, timeout=30))
+    # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
+    # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
+    try:
+        with sqlite3.connect(DB, timeout=30) as _merge_conn:
+            merge_backup_once(_merge_conn, db_path=DB)
+    except Exception:
+        LOG.warning('merge_backup_once failed at startup; continuing')
     # 2026-12-16 影子精進：啟動時記錄 signal_features 健康檢查，
     # 重啟後看這行 log 就知道累積有沒有恢復（只寫 log，不發通知）。
     try:
         with sqlite3.connect(DB, timeout=30) as _hc:
             LOG.info('signal_features health (startup): %s', health_check(_hc))
     except Exception: LOG.warning('signal_features health check failed at startup')
+    # v2 自動降級：啟動時先檢查一次，之後每小時心跳再檢查。
+    refresh_auto_demote()
     if os.getenv('TEST_TELEGRAM', '0') == '1':
         telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
         return
@@ -966,6 +1049,8 @@ def main():
                 with sqlite3.connect(DB, timeout=30) as _hc:
                     LOG.info('signal_features health (hourly): %s', health_check(_hc))
             except Exception: LOG.warning('signal_features health check failed (hourly)')
+            # v2 自動降級每小時檢查（滾動強訊號平均 R）。
+            refresh_auto_demote()
             try:
                 send_hourly_status(last_stats, last_error)
                 set_state('last_heartbeat_hour', hour)
