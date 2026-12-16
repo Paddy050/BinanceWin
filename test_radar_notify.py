@@ -92,7 +92,7 @@ class TestWorkerScanOncePath(unittest.TestCase):
 
     def test_telegram_sent_before_queue_tracking_in_scan(self):
         # v2：強訊號訊息改由 strong_alert_message() 組裝，呼叫順序不變。
-        tg = self.scan_src.find('telegram(strong_alert_message(symbol, r))')
+        tg = self.scan_src.find("telegram(strong_alert_message(symbol, r), kind='strong')")
         self.assertGreater(tg, 0, "strong-signal telegram call missing in scan_once")
         qt = self.scan_src.find("queue_tracking(venue,symbol,r)")
         self.assertGreater(qt, 0, "queue_tracking call missing in scan_once")
@@ -113,7 +113,7 @@ class TestWorkerScanOncePath(unittest.TestCase):
     def test_strong_telegram_text_unchanged(self):
         # v2：訊息文字移到 strong_alert_message()，表頭與免責聲明不變，
         # 並新增市場狀態／預期R／確認項數／空間一行（見 test_v2_gate）。
-        self.assertIn('telegram(strong_alert_message(symbol, r))', self.scan_src)
+        self.assertIn("telegram(strong_alert_message(symbol, r), kind='strong')", self.scan_src)
         self.assertIn('f"🎯 BinanceWin V5.5｜', self.src)
         self.assertIn("僅供研究，不自動下單", self.src)
 

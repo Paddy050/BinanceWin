@@ -21,6 +21,9 @@ from v2_gate import (V2_STRONG_COOLDOWN_MIN, apply_v2_gate,
 # 一次性合併（2026-12-16）：把備份的 6 筆 signal_features 併入
 # Volume DB，旗標檔存在即跳過；見 merge_backup_once.py。
 from merge_backup_once import merge_backup_once
+# Telegram 發送（2026-12-16）：長逾時＋重試＋單行失敗 log，
+# 修整點 ReadTimeoutError 與 traceback 噪音；見 telegram_send.py。
+from telegram_send import TelegramDeliveryError, send_telegram_message
 
 import requests
 import numpy as np
@@ -480,29 +483,32 @@ def set_state(key, value):
     with sqlite3.connect(DB, timeout=30) as c:
         c.execute('INSERT OR REPLACE INTO state (key,value) VALUES (?,?)', (key, str(value)))
 
-def telegram(message):
+def telegram(message, kind='notice'):
+    # 發送走 telegram_send：(connect 5s, read 30s)＋timeout/連線/5xx
+    # 重試（2s、5s、10s），最終失敗寫單行 warning 後拋
+    # TelegramDeliveryError。成功才回傳，呼叫端「成功才寫冷卻／
+    # 狀態」的既有語意不變。kind 只供 log 分類，不改訊息內容。
     token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
-    if not token or not chat:
-        raise RuntimeError('Missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID')
-    payload = json.dumps({'chat_id': chat, 'text': message}, ensure_ascii=True).encode('ascii')
-    r = HTTP.post(f'https://api.telegram.org/bot{token}/sendMessage', data=payload, headers={'Content-Type': 'application/json; charset=utf-8'}, timeout=TIMEOUT)
-    r.raise_for_status()
-    result = r.json()
-    if not result.get('ok'):
-        raise RuntimeError(f'Telegram error: {result.get("description")}')
+    return send_telegram_message(token, chat, message, kind=kind,
+                                 post=HTTP.post)
+
+# radar56 在自己的執行緒跑，沿用獨立 Session，避免與主掃描共用
+# 連線池；發送邏輯（逾時／重試／log）與主路徑一致。
+_RADAR56_HTTP = requests.Session()
+_RADAR56_HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.6'})
+
+def _radar56_kind(message):
+    if message.startswith('🌋'):
+        return 'explosive'
+    if message.startswith('🗞️'):
+        return 'news'
+    return 'move'
 
 def radar56_telegram(message):
-    # Keep the original worker's HTTP session and scheduling independent.
     token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
-    if not token or not chat:
-        raise RuntimeError('Missing Telegram variables')
-    try:
-        r = requests.post(f'https://api.telegram.org/bot{token}/sendMessage',
-                          json={'chat_id': chat, 'text': message}, timeout=(4, 7))
-        if not r.ok or not r.json().get('ok'):
-            raise RuntimeError('Telegram send rejected')
-    except requests.RequestException:
-        raise RuntimeError('Telegram network error') from None
+    return send_telegram_message(token, chat, message,
+                                 kind=_radar56_kind(message),
+                                 post=_RADAR56_HTTP.post)
 
 
 def tw_time(iso):
@@ -589,7 +595,7 @@ def notify(venue,symbol,row):
                  f'量 {row["volume"]:.2f}×｜RSI {row["rsi"]:.1f}｜KDJ {row["k"]:.0f}/{row["d"]:.0f}\n'
                  f'確認狀態：{confirmation}'+(f'（未過：{missing}）' if missing else '')+'\n'
                  '研究訊號｜非實際成交｜不自動下單。')
-        telegram(message)
+        telegram(message, kind='alert')
         c.execute('INSERT INTO alert_state (venue,symbol,direction,grade,score,active,last_sent_utc,updated_utc) VALUES (?,?,?,?,?,1,?,?) '
                   'ON CONFLICT(venue,symbol,direction) DO UPDATE SET grade=excluded.grade,score=excluded.score,active=1,last_sent_utc=excluded.last_sent_utc,updated_utc=excluded.updated_utc',
                   (venue,symbol,row['direction'],row['grade'],row['score'],now.isoformat(),now.isoformat()))
@@ -835,7 +841,7 @@ def scan_once():
             # （沿用既有 state 冷卻機制，冷卻分鐘數改用 v2 常數）。
             if not _strong_alert_due(last, time.time(), cooldown_min=V2_STRONG_COOLDOWN_MIN):continue
             if in_event_blackout(datetime.now(timezone.utc)):continue
-            telegram(strong_alert_message(symbol, r))
+            telegram(strong_alert_message(symbol, r), kind='strong')
             set_state(key,time.time());stats['sent']+=1
         except Exception:LOG.warning('alert failed %s',symbol)
         # 2026-12-11 即時通知修正：追蹤佇列與通知脫鉤。舊寫法在這裡
@@ -880,7 +886,10 @@ def send_hourly_status(stats,last_error=None):
         message+='\n\n'+digest
     else:
         keys=[]
-    telegram(message)
+    # 整點心跳與整點掃描槽重疊、同時打外部 API，整點最容易撞上
+    # Telegram 逾時尖峰；發送前錯開 3–15 秒（內容與格式不變）。
+    time.sleep(random.uniform(3, 15))
+    telegram(message, kind='hourly')
     if keys:
         sent.update({key:now for key in keys})
         set_state(STATS_KEY,json.dumps(sent,ensure_ascii=False))
@@ -988,7 +997,7 @@ def main():
     # v2 自動降級：啟動時先檢查一次，之後每小時心跳再檢查。
     refresh_auto_demote()
     if os.getenv('TEST_TELEGRAM', '0') == '1':
-        telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002')
+        telegram('\u2705 BinanceWin V5.6 Telegram \u6e2c\u8a66\u6210\u529f\uff1b\u4e0d\u4ee3\u8868\u884c\u60c5\u6383\u63cf\u6210\u529f\u3002', kind='test')
         return
     if os.getenv('ONCE', '0') == '1':
         stats = scan_once()
@@ -1037,8 +1046,12 @@ def main():
         local=datetime.now(TZ)
         if local.hour>=DAILY_REPORT_HOUR and get_state('last_daily_report_day')!=today:
             try:
-                telegram(daily_report())
+                telegram(daily_report(), kind='daily')
                 set_state('last_daily_report_day',today)
+            except TelegramDeliveryError:
+                # 發送失敗已在 telegram_send 寫單行 warning，這裡不再
+                # 印 traceback；last_daily_report_day 未寫，稍後會重試。
+                LOG.warning('Daily report delivery failed; will retry')
             except Exception: LOG.exception('Daily report failed; will retry')
         # Heartbeat on UTC hour, rather than 3600s after container boot.
         hour = int(time.time() // 3600)
@@ -1055,6 +1068,11 @@ def main():
                 send_hourly_status(last_stats, last_error)
                 set_state('last_heartbeat_hour', hour)
                 LOG.info('Hourly status sent for UTC hour %s', hour)
+            except TelegramDeliveryError:
+                # 發送失敗已在 telegram_send 寫單行 warning（kind=hourly），
+                # 這裡不再印 traceback；last_heartbeat_hour 未寫，
+                # 下一輪迴圈會再試。
+                LOG.warning('Hourly status delivery failed; retrying later')
             except Exception:
                 LOG.exception('Hourly status failed; retrying later')
         # Avoid sleeping across a scan boundary. Cap sleep for failed Telegram retries.

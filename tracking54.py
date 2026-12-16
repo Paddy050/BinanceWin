@@ -64,9 +64,15 @@ def track_active():
     with sqlite3.connect(mod.DB) as c: notices=c.execute('SELECT venue,symbol,t,notice FROM tracking54 WHERE notice IS NOT NULL').fetchall()
     for venue,symbol,t,notice in notices:
         try:
-            mod.telegram(notice+'\n僅供研究，不自動下單。')
+            mod.telegram(notice+'\n僅供研究，不自動下單。', kind='tracking')
             with sqlite3.connect(mod.DB) as c:c.execute('UPDATE tracking54 SET notice=NULL WHERE venue=? AND symbol=? AND t=?',(venue,symbol,t))
-        except Exception:mod.LOG.exception('Tracking notice failed')
+        except Exception as e:
+            # Telegram 發送失敗已寫單行 warning（kind=tracking），
+            # 不再印 traceback；notice 未清除，下一分鐘會重試。
+            if type(e).__name__=='TelegramDeliveryError':
+                mod.LOG.warning('Tracking notice delivery failed %s; will retry',symbol)
+            else:
+                mod.LOG.exception('Tracking notice failed')
 def tracking_count():
     init_tracking()
     with sqlite3.connect(w().DB) as c:return c.execute("SELECT COUNT(*) FROM tracking54 WHERE state IN ('WAIT','OPEN')").fetchone()[0]
