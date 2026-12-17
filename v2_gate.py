@@ -5,7 +5,12 @@
 為觀察訊號（照常記錄、進每小時 digest，不發即時強訊號）。因此 v2
 只會讓強訊號變少、不會變多。爆發通道維持影子模式，不受本模組影響。
 
-五道門檻（evaluate_v2_gate）：
+門檻（evaluate_v2_gate）：
+0. 市場狀態門檻（2026-12-17 新增）：BTC 處於多頭（牛市）狀態時，
+   強訊號一律降級為觀察。證據：離線驗證 10,632 筆已結算訊號
+   的時間外測試集，牛市狀態平均 -0.256R、熊市 +0.264R，且校準
+   表牛市分箱期望 R 全為負——這套評分在牛市追突破是負期望值。
+   此門檻只收緊、不放寬；可用 V2_BULL_REGIME_DEMOTE=0 關閉。
 1. 數據門檻：關鍵特徵（OI／資金費／CVD 相關欄位）缺失、
    candle_age_s > 120 秒、或價差超過既有門檻 → 不發強訊號。
    120 秒為 2026-12-16 定案值（原規劃 60 秒）：掃描在 K 線邊界
@@ -46,6 +51,7 @@ from signal_log import regime_label, shadow_expected_r
 
 __all__ = [
     "V2_ENABLED",
+    "V2_BULL_REGIME_DEMOTE",
     "V2_MIN_EXPECTED_R",
     "V2_REQUIRE_CONFIDENCE_OK",
     "V2_MAX_CANDLE_AGE_S",
@@ -61,6 +67,8 @@ __all__ = [
     "derivative_confirmations",
     "evaluate_v2_gate",
     "apply_v2_gate",
+    "demotion_reason_counts",
+    "format_demotion_breakdown",
     "rolling_strong_r",
     "auto_demote_state",
 ]
@@ -93,6 +101,11 @@ def _env_bool(name, default):
 # ---------------------------------------------------------------------------
 # 總開關：關閉時 apply_v2_gate 不降級任何訊號（回到第一階段行為）。
 V2_ENABLED = _env_bool("V2_ENABLED", True)
+# 市場狀態門檻（2026-12-17）：BTC 多頭（牛市）狀態時強訊號降級為
+# 觀察。證據：離線驗證時間外測試集牛市 -0.256R／熊市 +0.264R，
+# 校準表牛市分箱期望 R 全為負。設 V2_BULL_REGIME_DEMOTE=0 可關閉
+# （關閉後回到只看其餘門檻的行為；其餘門檻不變、不放寬）。
+V2_BULL_REGIME_DEMOTE = _env_bool("V2_BULL_REGIME_DEMOTE", True)
 # 預期 R 門檻：校準表收縮估計 >= 此值才可為強訊號。
 # 定案 0.0（原規劃 +0.10）：校準表無任何信心 ok 分箱可達 +0.10，
 # 會讓強訊號歸零；離線估算變體 B（>= 0.0 且信心 ok）105 筆強訊號
@@ -198,34 +211,56 @@ def evaluate_v2_gate(r, regime, btc_direction, candle_age_s,
         reasons: 未通過的原因清單（中文短語，供 digest 與 log 使用）。
         info: 供 Telegram 訊息與記錄用的明細（regime_label、
               expected_r、confidence、confirmations、confirmation_detail、
-              room_r、missing_features、candle_age_s）。
+              room_r、missing_features、candle_age_s、reason_codes、
+              bull_regime）。reason_codes 是與 reasons 對應的機器可讀
+              原因碼（regime_bull、data_missing:<特徵>、candle_age、
+              spread、expected_r、confidence、derivatives、room、
+              auto_demote），供 Scan complete 的降級原因統計使用；
+              中文 reasons 維持給人看的 digest「未通過」。
     """
     if not isinstance(r, dict):
         r = {}
     reasons = []
+    reason_codes = []
 
-    # 1) 數據門檻：關鍵特徵缺失。
+    # 0) 市場狀態門檻（2026-12-17）：BTC 多頭（牛市）狀態一律降級。
+    # 判定以 btc_direction 為準（1=多頭），regime 字串為輔，兩者
+    # 任一指向多頭即視為牛市狀態；未知／震盪／空頭不觸發。此門檻
+    # 與其他門檻獨立：其他門檻全過也照樣降級，照常記錄與結算，
+    # 只是不發即時強訊號、不進追蹤佇列（與其他 v2 降級同待遇）。
+    bull_regime = (btc_direction == 1) or (regime == "多頭")
+    if V2_BULL_REGIME_DEMOTE and bull_regime:
+        reasons.append("牛市狀態降級")
+        reason_codes.append("regime_bull")
+
+    # 1) 數據門檻：關鍵特徵缺失（原因碼逐特徵記錄，方便看出
+    # 到底缺哪一項，例如 data_missing:oi_change_24h）。
     missing = [name for name, key in _KEY_FEATURE_KEYS.items()
                if _finite(r.get(key)) is None]
     if missing:
         reasons.append("關鍵特徵缺失")
+        reason_codes.extend(f"data_missing:{name}" for name in missing)
 
     # 1b) 數據門檻：K 線新鮮度。
     age = _finite(candle_age_s)
     if age is None or age > V2_MAX_CANDLE_AGE_S:
         reasons.append("K線資料過舊")
+        reason_codes.append("candle_age")
 
     # 1c) 數據門檻：價差（有資料才判；universe 層已先過濾）。
     spread = _finite(spread_bps)
     if spread is not None and spread > V2_MAX_SPREAD_BPS:
         reasons.append("價差過大")
+        reason_codes.append("spread")
 
     # 2) 預期 R 門檻：查第一階段校準表（全樣本查表，非樣本外證據）。
     expected_r, confidence = shadow_expected_r(r.get("score"), regime)
     if expected_r is None or expected_r < V2_MIN_EXPECTED_R:
         reasons.append("預期R未達門檻")
+        reason_codes.append("expected_r")
     elif V2_REQUIRE_CONFIDENCE_OK and confidence != "ok":
         reasons.append("預期R低信心")
+        reason_codes.append("confidence")
 
     # 3) 衍生品確認：三項至少中 V2_MIN_CONFIRMATIONS 項。
     confirmations, confirmation_detail = derivative_confirmations(
@@ -233,6 +268,7 @@ def evaluate_v2_gate(r, regime, btc_direction, candle_age_s,
         r.get("funding_pctile_7d"), r.get("cvd_proxy"))
     if confirmations < V2_MIN_CONFIRMATIONS:
         reasons.append("衍生品確認不足")
+        reason_codes.append("derivatives")
 
     # 4) 風險幾何：前方空間。room_r 為 None 代表回望窗內找不到
     # 前方支撐／壓力（突破所有舊高低點，空間開放），視為通過，
@@ -240,10 +276,12 @@ def evaluate_v2_gate(r, regime, btc_direction, candle_age_s,
     room_r = _finite(r.get("room_r"))
     if room_r is not None and room_r < V2_MIN_ROOM_R:
         reasons.append("盈虧空間不足")
+        reason_codes.append("room")
 
     # 5) 自動降級啟動中：全部強訊號降級為觀察。
     if auto_demoted:
         reasons.append("自動降級中")
+        reason_codes.append("auto_demote")
 
     info = {
         "regime_label": regime_label(btc_direction, r.get("adx"),
@@ -255,6 +293,8 @@ def evaluate_v2_gate(r, regime, btc_direction, candle_age_s,
         "room_r": room_r,
         "missing_features": missing,
         "candle_age_s": age,
+        "reason_codes": reason_codes,
+        "bull_regime": bull_regime,
     }
     return (not reasons), reasons, info
 
@@ -264,7 +304,8 @@ def apply_v2_gate(rows, regime, btc_direction, candle_age_s,
     """對 rows 中所有強訊號套用 v2 門檻（原地修改 dict）。
 
     未通過者 grade 改為 '觀察訊號'，並標記 v2_demoted=True、
-    v2_reasons=[...]；通過者標記 v2_passed=True。所有被評估的
+    v2_reasons=[...]（中文）與 v2_reason_codes=[...]（機器可讀
+    原因碼）；通過者標記 v2_passed=True。所有被評估的
     強訊號都附上 v2 明細 dict（供 Telegram 訊息使用）。
     非強訊號列完全不動。V2_ENABLED 關閉時直接回傳 0。
 
@@ -285,8 +326,39 @@ def apply_v2_gate(rows, regime, btc_direction, candle_age_s,
             r["grade"] = "觀察訊號"
             r["v2_demoted"] = True
             r["v2_reasons"] = reasons
+            r["v2_reason_codes"] = info["reason_codes"]
             demoted += 1
     return demoted
+
+
+def demotion_reason_counts(rows):
+    """統計 rows 中被 v2 降級訊號的原因碼分布（純函式）。
+
+    每筆降級訊號的每個原因碼各計一次；data_missing:<特徵> 在
+    統計時歸併為 data_missing（特徵明細仍保留在該列的
+    v2_reason_codes 與 missing_features）。回傳 dict，例如
+    {'data_missing': 2, 'regime_bull': 1}；無降級時回傳 {}。
+    """
+    counts = {}
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("v2_demoted"):
+            continue
+        for code in r.get("v2_reason_codes") or []:
+            base = str(code).split(":", 1)[0]
+            counts[base] = counts.get(base, 0) + 1
+    return counts
+
+
+def format_demotion_breakdown(counts):
+    """把原因碼分布格式化成緊湊字串，例如 'data_missing:2,regime_bull:1'。
+
+    依次數由多到少、同次數依碼名字母序排列，確保 log 可解析
+    且順序穩定；空分布回傳空字串。
+    """
+    if not counts:
+        return ""
+    items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ",".join(f"{code}:{n}" for code, n in items)
 
 
 def rolling_strong_r(conn, window=None):

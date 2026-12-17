@@ -323,6 +323,117 @@ class AutoDemoteTest(unittest.TestCase):
         empty.close()
 
 
+class BullRegimeGateTest(unittest.TestCase):
+    """2026-12-17 牛市狀態門檻：BTC 多頭時強訊號降級為觀察。
+
+    證據：離線驗證時間外測試集牛市 -0.256R／熊市 +0.264R，
+    校準表牛市分箱期望 R 全為負。此門檻只收緊、不放寬。
+    """
+
+    def evaluate(self, regime, btc):
+        with mock.patch.object(v2_gate, "shadow_expected_r",
+                               pass_expected_r):
+            return evaluate_v2_gate(strong_row(), regime, btc, 30.0)
+
+    def test_bull_regime_demotes_even_when_all_else_passes(self):
+        passed, reasons, info = self.evaluate("多頭", 1)
+        self.assertFalse(passed)
+        self.assertIn("牛市狀態降級", reasons)
+        self.assertIn("regime_bull", info["reason_codes"])
+        self.assertTrue(info["bull_regime"])
+
+    def test_bear_and_range_do_not_trigger(self):
+        for regime, btc in (("空頭", -1), ("震盪", 0), ("未知", None)):
+            passed, reasons, info = self.evaluate(regime, btc)
+            self.assertTrue(passed, (regime, reasons))
+            self.assertNotIn("regime_bull", info["reason_codes"])
+            self.assertFalse(info["bull_regime"])
+
+    def test_btc_direction_alone_marks_bull(self):
+        passed, _, info = self.evaluate("未知", 1)
+        self.assertFalse(passed)
+        self.assertIn("regime_bull", info["reason_codes"])
+
+    def test_env_disable_restores_pass(self):
+        with mock.patch.object(v2_gate, "V2_BULL_REGIME_DEMOTE", False):
+            passed, reasons, info = self.evaluate("多頭", 1)
+        self.assertTrue(passed)
+        self.assertNotIn("regime_bull", info["reason_codes"])
+        # 關閉門檻不影響 bull_regime 的記錄值。
+        self.assertTrue(info["bull_regime"])
+
+    def test_apply_marks_reason_codes_on_row(self):
+        row = strong_row()
+        with mock.patch.object(v2_gate, "shadow_expected_r",
+                               pass_expected_r):
+            demoted = apply_v2_gate([row], "多頭", 1, 30.0)
+        self.assertEqual(demoted, 1)
+        self.assertEqual(row["grade"], "觀察訊號")
+        self.assertIn("牛市狀態降級", row["v2_reasons"])
+        self.assertIn("regime_bull", row["v2_reason_codes"])
+
+
+class DemotionReasonCodesTest(unittest.TestCase):
+    """降級原因碼：每道門檻有機器可讀代碼，供 Scan complete 統計。"""
+
+    def evaluate(self, row=None, age=30.0, spread=None, demoted=False,
+                 regime="空頭", btc=-1):
+        with mock.patch.object(v2_gate, "shadow_expected_r",
+                               pass_expected_r):
+            return evaluate_v2_gate(row or strong_row(), regime, btc, age,
+                                    spread_bps=spread, auto_demoted=demoted)
+
+    def test_missing_feature_code_names_the_feature(self):
+        _, _, info = self.evaluate(strong_row(oi_change_24h=None, cvd_proxy=None))
+        self.assertIn("data_missing:oi_change_24h", info["reason_codes"])
+        self.assertIn("data_missing:cvd_proxy", info["reason_codes"])
+
+    def test_each_gate_has_a_code(self):
+        _, _, info = self.evaluate(age=999.0)
+        self.assertIn("candle_age", info["reason_codes"])
+        _, _, info = self.evaluate(spread=99.0)
+        self.assertIn("spread", info["reason_codes"])
+        _, _, info = self.evaluate(strong_row(cvd_proxy=-0.5,
+                                              funding_pctile_7d=0.95))
+        self.assertIn("derivatives", info["reason_codes"])
+        _, _, info = self.evaluate(strong_row(room_r=1.0))
+        self.assertIn("room", info["reason_codes"])
+        _, _, info = self.evaluate(demoted=True)
+        self.assertIn("auto_demote", info["reason_codes"])
+
+    def test_expected_r_and_confidence_codes(self):
+        with mock.patch.object(v2_gate, "shadow_expected_r",
+                               lambda s, r: (-0.2, "ok")):
+            _, _, info = evaluate_v2_gate(strong_row(), "空頭", -1, 30.0)
+        self.assertIn("expected_r", info["reason_codes"])
+        with mock.patch.object(v2_gate, "shadow_expected_r",
+                               lambda s, r: (0.05, "low")):
+            _, _, info = evaluate_v2_gate(strong_row(), "空頭", -1, 30.0)
+        self.assertIn("confidence", info["reason_codes"])
+
+    def test_passing_signal_has_no_codes(self):
+        passed, reasons, info = self.evaluate()
+        self.assertTrue(passed)
+        self.assertEqual(info["reason_codes"], [])
+
+    def test_counts_merge_data_missing_and_skip_passed(self):
+        bull = strong_row()
+        missing = strong_row(oi_change_24h=None)
+        good = strong_row()
+        with mock.patch.object(v2_gate, "shadow_expected_r",
+                               pass_expected_r):
+            apply_v2_gate([bull], "多頭", 1, 30.0)
+            apply_v2_gate([missing, good], "空頭", -1, 30.0)
+        counts = v2_gate.demotion_reason_counts([bull, missing, good])
+        self.assertEqual(counts, {"regime_bull": 1, "data_missing": 1})
+        self.assertEqual(v2_gate.format_demotion_breakdown(counts),
+                         "data_missing:1,regime_bull:1")
+        self.assertEqual(v2_gate.format_demotion_breakdown({}), "")
+
+    def test_config_default_bull_demote_enabled(self):
+        self.assertTrue(v2_gate.V2_BULL_REGIME_DEMOTE)
+
+
 class TelegramMessageTest(unittest.TestCase):
     def test_strong_message_has_v2_fields(self):
         import worker

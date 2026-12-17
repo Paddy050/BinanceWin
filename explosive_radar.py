@@ -13,8 +13,9 @@
   呼叫端（radar56.market_loop）會用 try/except 包住，爆發通道
   出錯絕不能拖垮原本的雷達迴圈。
 
-K 線來源：Binance websocket 的 1m kline dict（o/h/l/c/q/t/x），
-不是 radar56.Bar（Bar 沒有 open/low，無法直接餵給 explosive）。
+K 線來源：radar56 標準化的 1m bar dict（t/o/h/l/c/q，2026-12-17
+起由 OKX／BingX 公開 REST 提供已收盤 K 線），不是 radar56.Bar
+（Bar 沒有 open/low，無法直接餵給 explosive）。
 """
 
 import json

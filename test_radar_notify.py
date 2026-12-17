@@ -114,7 +114,7 @@ class TestWorkerScanOncePath(unittest.TestCase):
         # v2：訊息文字移到 strong_alert_message()，表頭與免責聲明不變，
         # 並新增市場狀態／預期R／確認項數／空間一行（見 test_v2_gate）。
         self.assertIn("telegram(strong_alert_message(symbol, r), kind='strong')", self.scan_src)
-        self.assertIn('f"🎯 BinanceWin V5.5｜', self.src)
+        self.assertIn('f"🎯 BinanceWin V5.6｜', self.src)
         self.assertIn("僅供研究，不自動下單", self.src)
 
     def test_notify_is_dead_code_documented(self):

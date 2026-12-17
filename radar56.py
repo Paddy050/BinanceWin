@@ -17,13 +17,16 @@ from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
-import websocket
-
 LOG = logging.getLogger("radar56")
 TW = ZoneInfo("Asia/Taipei")
 KST = ZoneInfo("Asia/Seoul")
-FUT = "https://fapi.binance.com"
-SPOT = "https://api.binance.com"
+# 市場資料源（2026-12-17 修復）：原 Binance fapi／fstream 在
+# Railway 美西地區回 HTTP 451（Unavailable For Legal Reasons），
+# 導致 feed 每約 10 秒重試刷 log。改與主掃描一致：OKX 為主、
+# BingX 備援，皆為公開 REST（不需金鑰、不下單）。公告通道
+# （Upbit／Bithumb／Binance 公告）維持原樣，失敗時已有單次警告。
+OKX = "https://www.okx.com"
+BINGX = "https://open-api.bingx.com"
 UP = "https://api-manager.upbit.com/api/v1/announcements"
 BI = "https://www.binance.com/bapi/composite/v1/public/cms/article"
 HEADER = {"User-Agent": "Mozilla/5.0", "clienttype": "web", "lang": "en"}
@@ -218,8 +221,9 @@ class Bar:
         return cls(int(x[0]), float(x[2]), float(x[4]), float(x[7]))
 
     @classmethod
-    def stream(cls, k):
-        return cls(int(k["t"]), float(k["h"]), float(k["c"]), float(k["q"]), k["x"] is True)
+    def from_dict(cls, d):
+        """由標準化 bar dict（t/o/h/l/c/q）建立 Bar（已收盤）。"""
+        return cls(int(d["t"]), float(d["h"]), float(d["c"]), float(d["q"]))
 
 
 def score(history, bar, min_quote, factor, require_break=True):
@@ -316,186 +320,357 @@ def announce_loop(db, send):
             time.sleep(max(1,interval-(time.monotonic()-started)))
 
 
-def universe(db):
-    instruments=get(FUT+"/fapi/v1/exchangeInfo")["symbols"]
-    available={x["symbol"] for x in instruments if x.get("status")=="TRADING" and x.get("contractType")=="PERPETUAL" and x.get("quoteAsset")=="USDT" and SYMBOL.fullmatch(x["symbol"])}
-    rows=get(FUT+"/fapi/v1/ticker/24hr")
-    top=max(1,min(80,int(os.getenv("RADAR56_TOP_N","35"))))
-    pinned=[x.strip().upper() for x in os.getenv("RADAR56_PINNED","IOTXUSDT").split(",") if x.strip()]
+def venue_symbol(venue, sym):
+    """內部代號（例如 IOTXUSDT）→ 各交易所的合約代號。"""
+    base = sym[:-4] if sym.endswith("USDT") else sym
+    return f"{base}-USDT-SWAP" if venue == "OKX" else f"{base}-USDT"
+
+
+def canonical_symbol(venue, symbol):
+    """各交易所合約代號 → 內部代號（例如 IOTXUSDT），維持既有 DB 鍵。"""
+    if venue == "OKX":
+        return symbol.replace("-USDT-SWAP", "USDT")
+    return symbol.replace("-USDT", "USDT")
+
+
+def okx_data(path, params=None):
+    data = get(OKX + path, params)
+    if not isinstance(data, dict) or str(data.get("code")) != "0" or not isinstance(data.get("data"), list):
+        raise ValueError("Unexpected OKX response")
+    return data["data"]
+
+
+def bingx_data(path, params=None):
+    data = get(BINGX + path, params)
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected BingX response")
+    return data.get("data")
+
+
+def market_universe(db, venue):
+    """依 24h 成交額排序的永續合約名單（內部代號），與主掃描同邏輯。"""
+    if venue == "OKX":
+        instruments = okx_data("/api/v5/public/instruments", {"instType": "SWAP"})
+        available = {canonical_symbol(venue, x["instId"]) for x in instruments
+                     if x.get("state") == "live" and x.get("settleCcy") == "USDT"
+                     and x.get("instId", "").endswith("-USDT-SWAP")}
+        rows = []
+        for t in okx_data("/api/v5/market/tickers", {"instType": "SWAP"}):
+            sym = canonical_symbol(venue, t.get("instId", ""))
+            if sym not in available:
+                continue
+            try:
+                turnover = float(t.get("volCcy24h") or 0) * float(t.get("last") or 0)
+            except (TypeError, ValueError):
+                continue
+            if turnover > 0:
+                rows.append((turnover, sym))
+    else:
+        contracts = bingx_data("/openApi/swap/v2/quote/contracts")
+        tickers = bingx_data("/openApi/swap/v2/quote/ticker")
+        if isinstance(contracts, dict):
+            contracts = [contracts]
+        if isinstance(tickers, dict):
+            tickers = [tickers]
+        if not isinstance(contracts, list) or not isinstance(tickers, list):
+            raise ValueError("Unexpected BingX universe")
+        available = {canonical_symbol(venue, x["symbol"]) for x in contracts
+                     if x.get("symbol", "").endswith("-USDT")
+                     and str(x.get("status", "1")) in ("1", "TRADING")}
+        rows = []
+        for t in tickers:
+            sym = canonical_symbol(venue, t.get("symbol", ""))
+            if sym not in available:
+                continue
+            try:
+                turnover = float(t.get("quoteVolume") or 0)
+            except (TypeError, ValueError):
+                continue
+            if turnover > 0:
+                rows.append((turnover, sym))
+    if not rows:
+        raise ValueError(f"empty {venue} universe")
+    top = max(1, min(80, int(os.getenv("RADAR56_TOP_N", "35"))))
+    pinned = [x.strip().upper() for x in os.getenv("RADAR56_PINNED", "IOTXUSDT").split(",") if x.strip()]
     with db_open(db) as c:
-        data=c.execute("SELECT payload FROM radar56 WHERE kind='news' AND ts>=? ORDER BY ts DESC LIMIT 20",(time.time()-6*3600,)).fetchall()
-    news=[t+"USDT" for (s,) in data for t in json.loads(s).get("tickers",[])]
-    ranks=sorted((x for x in rows if x["symbol"] in available),key=lambda x:float(x["quoteVolume"]),reverse=True)[:top]
-    return list(dict.fromkeys(x for x in news+pinned+[v["symbol"] for v in ranks] if x in available))[:100]
+        data = c.execute("SELECT payload FROM radar56 WHERE kind='news' AND ts>=? ORDER BY ts DESC LIMIT 20", (time.time() - 6 * 3600,)).fetchall()
+    news = [t + "USDT" for (s,) in data for t in json.loads(s).get("tickers", [])]
+    ranks = [sym for _, sym in sorted(rows, reverse=True)[:top]]
+    return list(dict.fromkeys(x for x in news + pinned + ranks if x in available))[:100]
 
 
-def spread_ok(book, limit):
+def parse_okx_bars(rows):
+    """OKX K 線列 → 標準化 bar dict 清單（只留已收盤、依時間升序）。"""
+    bars = []
+    for x in rows or []:
+        if len(x) < 9 or str(x[8]) != "1":
+            continue
+        bars.append({"t": int(x[0]), "o": float(x[1]), "h": float(x[2]),
+                     "l": float(x[3]), "c": float(x[4]), "q": float(x[7])})
+    return sorted(bars, key=lambda b: b["t"])
+
+
+def parse_bingx_bars(rows, now_ms):
+    """BingX K 線列 → 標準化 bar dict 清單（只留已收盤、依時間升序）。"""
+    bars = []
+    for x in rows or []:
+        t = int(x["time"])
+        if t + 60000 > now_ms:
+            continue
+        close = float(x["close"])
+        quote = float(x.get("quoteVolume") or float(x.get("volume") or 0) * close)
+        bars.append({"t": t, "o": float(x["open"]), "h": float(x["high"]),
+                     "l": float(x["low"]), "c": close, "q": quote})
+    return sorted(bars, key=lambda b: b["t"])
+
+
+def fetch_bars(venue, sym, limit=100):
+    """抓某標的最近 limit 根已收盤 1m K 線（標準化 bar dict）。"""
+    vsym = venue_symbol(venue, sym)
+    if venue == "OKX":
+        rows = okx_data("/api/v5/market/history-candles",
+                        {"instId": vsym, "bar": "1m", "limit": min(limit, 300)})
+        return parse_okx_bars(rows)
+    rows = bingx_data("/openApi/swap/v3/quote/klines",
+                      {"symbol": vsym, "interval": "1m", "limit": limit})
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected BingX candles")
+    return parse_bingx_bars(rows, int(time.time() * 1000))
+
+
+def fetch_book(venue, sym):
+    """回傳 (bid, ask) float；取不到或不合理時拋錯由呼叫端處理。"""
+    vsym = venue_symbol(venue, sym)
+    if venue == "OKX":
+        row = okx_data("/api/v5/market/ticker", {"instId": vsym})[0]
+        bid, ask = float(row["bidPx"]), float(row["askPx"])
+    else:
+        row = bingx_data("/openApi/swap/v2/quote/ticker", {"symbol": vsym})
+        if isinstance(row, list):
+            row = row[0]
+        bid, ask = float(row["bidPrice"]), float(row["askPrice"])
+    if not (math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask):
+        raise ValueError("invalid book")
+    return bid, ask
+
+
+def spread_ok(bid, ask, limit):
     try:
-        bid,ask=float(book["bidPrice"]),float(book["askPrice"])
-        return math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask and 10000*(ask-bid)/((bid+ask)/2)<=limit
-    except (KeyError, ValueError, TypeError):
+        return 0 < bid <= ask and 10000 * (ask - bid) / ((bid + ask) / 2) <= limit
+    except (TypeError, ValueError, ZeroDivisionError):
         return False
 
 
-def spot_status(sym,t,minq,mult):
+def spot_status(sym, t, minq, mult):
+    """現貨同步確認（輔助資訊）：用 OKX 現貨 1m K 線，失敗回未確認。"""
     try:
-        raw=get(SPOT+"/api/v3/klines",{"symbol":sym,"interval":"1m","limit":61,"endTime":t+59999})
-        bars=[Bar.rest(x) for x in raw]
-        curr=bars[-1]
-        if curr.t!=t:
+        base = sym[:-4] if sym.endswith("USDT") else sym
+        rows = okx_data("/api/v5/market/candles",
+                        {"instId": f"{base}-USDT", "bar": "1m", "limit": 61})
+        bars = [Bar.from_dict(b) for b in parse_okx_bars(rows)]
+        curr = next((b for b in bars if b.t == t), None)
+        if curr is None:
             return "未確認"
-        return "同步突破放量" if score(bars[:-1],curr,minq,mult) else "未同步確認"
+        return "同步突破放量" if score(bars, curr, minq, mult) else "未同步確認"
     except Exception:
         return "未確認（無對應現貨或資料暫不可用）"
 
 
-def flag(db,send,sym,bar,hit,cooldown,minq,mult,maxspread):
-    key=f"move:{sym}:{bar.t}"
-    if present(db,key) or recent(db,"move",sym,cooldown) or time.time()*1000-bar.t>90000:
+def flag(db, send, venue, sym, bar, hit, cooldown, minq, mult, maxspread):
+    key = f"move:{sym}:{bar.t}"
+    if present(db, key) or recent(db, "move", sym, cooldown) or time.time() * 1000 - bar.t > 90000:
         return
-    book=get(FUT+"/fapi/v1/ticker/bookTicker",{"symbol":sym})
-    if not spread_ok(book,maxspread):
+    bid, ask = fetch_book(venue, sym)
+    if not spread_ok(bid, ask, maxspread):
         return
-    observed=int(time.time()*1000)
-    spot=spot_status(sym,bar.t,max(1000,minq/5),mult)
-    if time.time()*1000-bar.t>90000:
+    observed = int(time.time() * 1000)
+    spot = spot_status(sym, bar.t, max(1000, minq / 5), mult)
+    if time.time() * 1000 - bar.t > 90000:
         return
-    level,ratio=hit
-    at=datetime.fromtimestamp(bar.t/1000,timezone.utc)
-    stamp=datetime.now(TW).strftime("%H:%M:%S")
-    send(f"{'🟢 量價優先' if spot=='同步突破放量' else '⚡ 異動預警'}｜{sym}｜幣安永續 1 分\n"
-         f"{tw(at)} K 線（{'已收' if bar.closed else '未收，可能縮回'}）｜訊號價 {bar.price:g}｜前 30 分高 {level:g}\n"
+    level, ratio = hit
+    at = datetime.fromtimestamp(bar.t / 1000, timezone.utc)
+    stamp = datetime.now(TW).strftime("%H:%M:%S")
+    send(f"{'🟢 量價優先' if spot == '同步突破放量' else '⚡ 異動預警'}｜{sym}｜{venue} 永續 1 分\n"
+         f"{tw(at)} K 線（已收）｜訊號價 {bar.price:g}｜前 30 分高 {level:g}\n"
          f"成交額 {bar.quote:,.0f} U（前 60 分中位數 {ratio:.1f}×）｜現貨：{spot}\n"
-         f"檢查時買一／賣一 {book['bidPrice']} / {book['askPrice']}｜台灣 {stamp}\n僅觀察，不是進場訊號；先看回踩。")
-    remember(db,key,"move",sym,{"price":bar.price,"closed":bar.closed,"level":level,"quote":bar.quote,"ratio":ratio,
-                             "bid":book["bidPrice"],"ask":book["askPrice"],"spot":spot,"observed_ms":observed})
+         f"檢查時買一／賣一 {bid:g} / {ask:g}｜台灣 {stamp}\n僅觀察，不是進場訊號；先看回踩。")
+    remember(db, key, "move", sym, {"price": bar.price, "closed": bar.closed, "level": level, "quote": bar.quote, "ratio": ratio,
+                             "bid": bid, "ask": ask, "spot": spot, "observed_ms": observed})
 
 
-def seed(sym):
-    t0=int(time.time()*1000)//60000*60000
-    bars=get(FUT+"/fapi/v1/klines",{"symbol":sym,"interval":"1m","limit":61,"endTime":t0-1})
-    return OrderedDict((x.t,x) for x in map(Bar.rest,bars) if x.t<t0)
+def seed(venue, sym):
+    """種子歷史：回傳 (Bar OrderedDict, bar dict 清單)，皆為已收盤 1m。"""
+    dicts = fetch_bars(venue, sym, limit=100)
+    return OrderedDict((d["t"], Bar.from_dict(d)) for d in dicts), dicts
 
 
-def market_loop(db,send):
-    minq=max(1000,float(os.getenv("RADAR56_MIN_QUOTE","30000")))
-    mult=max(1,float(os.getenv("RADAR56_RVOL","3")))
-    spread=max(1,float(os.getenv("RADAR56_MAX_SPREAD_BPS","30")))
-    cool=max(60,int(os.getenv("RADAR56_COOLDOWN_MIN","30"))*60)
-    wsbase=os.getenv("RADAR56_WS","wss://fstream.binance.com/market/stream?streams=")
-    attempted={}
-    # 爆發通道（影子模式）：每幣種一份 1m 全 K 線歷史（o/h/l/c/q，
-    # Bar 沒有 open/low 所以另外存）與 Stage 2 追蹤狀態。
-    # 開關：RADAR56_EXPLOSIVE_ENABLED，預設開啟（只觀察、不發強訊號）。
+def feed_backoff_s(failures):
+    """feed 連續失敗的退避秒數：10→20→40→80→160→300 上限（純函式）。"""
+    return min(300, 10 * 2 ** min(max(int(failures) - 1, 0), 5))
+
+
+def _start_feed(db, venue_order):
+    """依序嘗試各資料源：universe＋種子成功才算啟動；全失敗拋最後錯誤。"""
+    last = None
+    for venue in venue_order:
+        try:
+            names = market_universe(db, venue)
+            histories, dicts_by_sym = {}, {}
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                tasks = {s: pool.submit(seed, venue, s) for s in names}
+                for sym, f in tasks.items():
+                    try:
+                        histories[sym], dicts_by_sym[sym] = f.result()
+                    except Exception:
+                        histories[sym], dicts_by_sym[sym] = OrderedDict(), []
+            seeded = sum(bool(h) for h in histories.values())
+            if not seeded:
+                raise ValueError(f"no {venue} symbol seeded")
+            LOG.info("RADAR56 seeded %d/%d futures via %s; starting 1m poll feed", seeded, len(names), venue)
+            return venue, names, histories, dicts_by_sym
+        except Exception as e:
+            last = e
+            LOG.warning("RADAR56 %s feed unavailable: %s", venue, type(e).__name__)
+    raise last or ValueError("no feed venue available")
+
+
+def _explosive_on_closed_bar(db, send, venue, sym, bar_dict, expl_bars, expl_state):
+    """爆發通道（影子／觀察模式）：對一根已收盤 1m K 線跑 Stage 1/2。
+
+    Stage 1 只發觀察訊息；冷卻／每日上限只在 Telegram 成功發出後
+    才登記（2026-12-11 修正，維持不變）。Stage 2 只寫
+    signal_features，不發 Telegram、不升為強訊號。
+    """
+    from explosive_radar import (
+        check_explosive_pullback, check_explosive_trigger,
+        explosive_cooldown_ok, explosive_daily_ok,
+        kline_to_bar, log_explosive_entry,
+        log_explosive_stage1, record_explosive,
+    )
+    _bar = kline_to_bar(bar_dict)
+    if _bar is None:
+        return
+    _bars = expl_bars.setdefault(sym, [])
+    if not _bars or _bars[-1]["t"] != _bar["t"]:
+        _bars.append(_bar)
+        while len(_bars) > 1500:
+            _bars.pop(0)
+    _idx = len(_bars) - 1
+    _state = expl_state.get(sym)
+    if _state is None:
+        if explosive_cooldown_ok(db, sym, _bar["t"]) and explosive_daily_ok(db, sym, _bar["t"]):
+            _trig = check_explosive_trigger(_bars, _idx)
+            if _trig:
+                try:
+                    with db_open(db) as _c:
+                        log_explosive_stage1(_c, venue, sym, _trig)
+                except Exception:
+                    LOG.warning("RADAR56 explosive log failed %s", sym)
+                _chg = _trig.get("change_24h")
+                _chg_txt = f"{_chg:+.0%}" if _chg is not None else "未知"
+                send(f"🌋 爆發異動｜觀察中｜{sym}｜1m 收 {_trig['price']:g}｜突破 {_trig['breakout_level']:g}\n"
+                     f"成交額 {_trig['quote']:,.0f} U（{_trig['rvol']:.1f}×）｜24h {_chg_txt}\n"
+                     f"僅觀察，不是進場訊號；先看回踩。")
+                record_explosive(db, sym, _trig)
+                expl_state[sym] = {"trigger": _trig, "start_idx": _idx + 1}
+    else:
+        _res = check_explosive_pullback(_bars, _state["trigger"], _state["start_idx"])
+        if _res is not None:
+            # Stage 2 完成只寫 signal_features（候選訊號），
+            # 不發 Telegram、不升為強訊號；放棄／否決／跳過也清狀態。
+            if "entry" in _res:
+                try:
+                    with db_open(db) as _c:
+                        log_explosive_entry(_c, venue, sym, _state["trigger"], _res)
+                except Exception:
+                    LOG.warning("RADAR56 explosive entry log failed %s", sym)
+            expl_state.pop(sym, None)
+        elif _bars[-1]["t"] > _state["trigger"]["t"] + 360 * 60_000:
+            # 超過 6 小時回踩窗仍未完成：放棄本次觸發。
+            expl_state.pop(sym, None)
+
+
+def market_loop(db, send):
+    minq = max(1000, float(os.getenv("RADAR56_MIN_QUOTE", "30000")))
+    mult = max(1, float(os.getenv("RADAR56_RVOL", "3")))
+    spread = max(1, float(os.getenv("RADAR56_MAX_SPREAD_BPS", "30")))
+    cool = max(60, int(os.getenv("RADAR56_COOLDOWN_MIN", "30")) * 60)
+    poll_s = max(5, int(os.getenv("RADAR56_POLL_S", "15")))
+    venue_order = [v.strip() for v in os.getenv("RADAR56_VENUE_ORDER", "OKX,BingX").split(",") if v.strip() in ("OKX", "BingX")] or ["OKX", "BingX"]
+    # 爆發通道（影子模式）：每幣種一份 1m 全 K 線歷史（o/h/l/c/q）
+    # 與 Stage 2 追蹤狀態。開關：RADAR56_EXPLOSIVE_ENABLED，
+    # 預設開啟（只觀察、不發強訊號）。
     explosive_enabled = os.getenv("RADAR56_EXPLOSIVE_ENABLED", "1") == "1"
     expl_bars = {}
     expl_state = {}
-    with ThreadPoolExecutor(max_workers=6) as seeds, ThreadPoolExecutor(max_workers=3) as checks:
-        queue={}
+    attempted = {}
+    failures = 0
+    with ThreadPoolExecutor(max_workers=3) as checks:
+        queue = {}
         while True:
-            ws=None
             try:
-                names=universe(db)
-                if not names:
-                    raise ValueError("empty Binance universe")
-                histories={}
-                tasks={s:seeds.submit(seed,s) for s in names}
-                for sym, f in tasks.items():
-                    try:
-                        histories[sym]=f.result()
-                    except Exception:
-                        histories[sym]=OrderedDict()
-                LOG.info("RADAR56 seeded %d/%d futures; starting 1m feed",sum(bool(h) for h in histories.values()),len(names))
-                ws=websocket.create_connection(wsbase+"/".join(f"{s.lower()}@kline_1m" for s in names),timeout=18)
-                until=time.monotonic()+900
-                while time.monotonic()<until:
-                    m=json.loads(ws.recv())
-                    k=m.get("data",m).get("k")
-                    if not isinstance(k,dict) or k.get("s") not in histories or k.get("i")!="1m":
-                        continue
-                    sym=k["s"]; b=Bar.stream(k); hist=histories[sym]
-                    if b.closed:
-                        hist[b.t]=b
-                        while len(hist)>64:
-                            hist.popitem(last=False)
-                    # --- 爆發通道（影子／觀察模式）---
-                    # 只在已收盤的 1m K 線上跑 Stage 1 / Stage 2；
-                    # 任何例外都只寫 warning，絕不能拖垮原本的雷達迴圈。
-                    if explosive_enabled:
+                venue, names, histories, dicts_by_sym = _start_feed(db, venue_order)
+                if failures:
+                    LOG.info("RADAR56 feed recovered via %s after %d failed attempt(s)", venue, failures)
+                failures = 0
+                last_seen = {}
+                for sym in names:
+                    seed_dicts = dicts_by_sym.get(sym) or []
+                    last_seen[sym] = seed_dicts[-1]["t"] if seed_dicts else 0
+                    if explosive_enabled and seed_dicts:
+                        merged = {d["t"]: d for d in expl_bars.get(sym, [])}
+                        merged.update({d["t"]: d for d in seed_dicts})
+                        expl_bars[sym] = [merged[t] for t in sorted(merged)][-1500:]
+                warned_syms = set()
+                until = time.monotonic() + 900
+                while time.monotonic() < until:
+                    round_started = time.monotonic()
+                    round_ok = 0
+                    for sym in names:
                         try:
-                            from explosive_radar import (
-                                check_explosive_pullback, check_explosive_trigger,
-                                explosive_cooldown_ok, explosive_daily_ok,
-                                kline_to_bar, log_explosive_entry,
-                                log_explosive_stage1, record_explosive,
-                            )
-                            _bar = kline_to_bar(k)
-                            if _bar is not None and b.closed:
-                                _bars = expl_bars.setdefault(sym, [])
-                                if not _bars or _bars[-1]["t"] != _bar["t"]:
-                                    _bars.append(_bar)
-                                    while len(_bars) > 1500:
-                                        _bars.pop(0)
-                                _idx = len(_bars) - 1
-                                _state = expl_state.get(sym)
-                                if _state is None:
-                                    if explosive_cooldown_ok(db, sym, _bar["t"]) and explosive_daily_ok(db, sym, _bar["t"]):
-                                        _trig = check_explosive_trigger(_bars, _idx)
-                                        if _trig:
-                                            try:
-                                                with db_open(db) as _c:
-                                                    log_explosive_stage1(_c, "Binance", sym, _trig)
-                                            except Exception:
-                                                LOG.warning("RADAR56 explosive log failed %s", sym)
-                                            _chg = _trig.get("change_24h")
-                                            _chg_txt = f"{_chg:+.0%}" if _chg is not None else "未知"
-                                            send(f"🌋 爆發異動｜觀察中｜{sym}｜1m 收 {_trig['price']:g}｜突破 {_trig['breakout_level']:g}\n"
-                                                 f"成交額 {_trig['quote']:,.0f} U（{_trig['rvol']:.1f}×）｜24h {_chg_txt}\n"
-                                                 f"僅觀察，不是進場訊號；先看回踩。")
-                                            # 2026-12-11 即時通知修正：冷卻／每日上限只在
-                                            # Telegram 成功發出後才登記。舊寫法先登記再
-                                            # 發送，發送失敗（網路錯誤）也會消耗 60 分鐘
-                                            # 冷卻與每日 2 次額度，該次觸發就永遠收不到
-                                            # 通知。發送失敗時外層 except 會記 warning，
-                                            # 不登記冷卻，下一根 K 線仍有機會重發。
-                                            record_explosive(db, sym, _trig)
-                                            expl_state[sym] = {"trigger": _trig, "start_idx": _idx + 1}
-                                else:
-                                    _res = check_explosive_pullback(_bars, _state["trigger"], _state["start_idx"])
-                                    if _res is not None:
-                                        # Stage 2 完成只寫 signal_features（候選訊號），
-                                        # 不發 Telegram、不升為強訊號；放棄／否決／跳過也清狀態。
-                                        if "entry" in _res:
-                                            try:
-                                                with db_open(db) as _c:
-                                                    log_explosive_entry(_c, "Binance", sym, _state["trigger"], _res)
-                                            except Exception:
-                                                LOG.warning("RADAR56 explosive entry log failed %s", sym)
-                                        expl_state.pop(sym, None)
-                                    elif _bars[-1]["t"] > _state["trigger"]["t"] + 360 * 60_000:
-                                        # 超過 6 小時回踩窗仍未完成：放棄本次觸發。
-                                        expl_state.pop(sym, None)
-                        except Exception:
-                            LOG.warning("RADAR56 explosive check failed %s", sym)
-                    for s, f in list(queue.items()):
-                        if f.done():
-                            del queue[s]
-                            try:
-                                f.result()
-                            except Exception as e:
-                                LOG.warning("RADAR56 %s observation skipped: %s",s,type(e).__name__)
-                    if len(queue)>=9 or sym in queue or attempted.get(sym)==b.t or time.time()*1000-b.t>90000:
-                        continue
-                    hit=score(hist.values(),b,minq,mult)
-                    if hit:
-                        attempted[sym]=b.t
-                        queue[sym]=checks.submit(flag,db,send,sym,b,hit,cool,minq,mult,spread)
+                            fresh = fetch_bars(venue, sym, limit=5)
+                        except Exception as e:
+                            if sym not in warned_syms:
+                                LOG.warning("RADAR56 %s %s bars unavailable: %s", venue, sym, type(e).__name__)
+                                warned_syms.add(sym)
+                            continue
+                        warned_syms.discard(sym)
+                        round_ok += 1
+                        hist = histories[sym]
+                        for d in fresh:
+                            if d["t"] <= last_seen[sym]:
+                                continue
+                            last_seen[sym] = d["t"]
+                            b = Bar.from_dict(d)
+                            hist[b.t] = b
+                            while len(hist) > 64:
+                                hist.popitem(last=False)
+                            if explosive_enabled:
+                                try:
+                                    _explosive_on_closed_bar(db, send, venue, sym, d, expl_bars, expl_state)
+                                except Exception:
+                                    LOG.warning("RADAR56 explosive check failed %s", sym)
+                            for s, f in list(queue.items()):
+                                if f.done():
+                                    del queue[s]
+                                    try:
+                                        f.result()
+                                    except Exception as e:
+                                        LOG.warning("RADAR56 %s observation skipped: %s", s, type(e).__name__)
+                            if len(queue) >= 9 or sym in queue or attempted.get(sym) == b.t or time.time() * 1000 - b.t > 90000:
+                                continue
+                            hit = score(hist.values(), b, minq, mult)
+                            if hit:
+                                attempted[sym] = b.t
+                                queue[sym] = checks.submit(flag, db, send, venue, sym, b, hit, cool, minq, mult, spread)
+                    if names and round_ok == 0:
+                        raise ValueError(f"all {venue} symbols failed")
+                    time.sleep(max(1, poll_s - (time.monotonic() - round_started)))
             except Exception as e:
-                LOG.warning("RADAR56 feed retry: %s",type(e).__name__)
-                time.sleep(10)
-            finally:
-                if ws:
-                    ws.close()
+                failures += 1
+                if failures == 1:
+                    LOG.warning("RADAR56 feed unavailable: %s; retrying with backoff", type(e).__name__)
+                time.sleep(feed_backoff_s(failures))
 
 
 def start(db, make_sender):

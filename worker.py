@@ -17,7 +17,7 @@ from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
 # 未過關降級為觀察（記錄＋digest，不發即時強訊號）。設定與門檻
 # 定義集中在 v2_gate.py；既有評分門檻不放寬，強訊號只會變少。
 from v2_gate import (V2_STRONG_COOLDOWN_MIN, apply_v2_gate,
-                     auto_demote_state)
+                     auto_demote_state, demotion_reason_counts)
 # 一次性合併（2026-12-16）：把備份的 6 筆 signal_features 併入
 # Volume DB，旗標檔存在即跳過；見 merge_backup_once.py。
 from merge_backup_once import merge_backup_once
@@ -543,7 +543,7 @@ def strong_alert_message(symbol, r):
     v2 明細由 v2_gate.apply_v2_gate 附在 r['v2']；沒有明細時
     （例如舊路徑）只顯示原有欄位，不造假數字。
     """
-    lines = [f"🎯 BinanceWin V5.5｜{symbol} {r['direction']} {r['score']}分",
+    lines = [f"🎯 BinanceWin V5.6｜{symbol} {r['direction']} {r['score']}分",
              f"進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}",
              f"ADX {r['adx']:.1f}｜放量 {r['volume']:.2f}×｜OI {r['oi']:+.1%}｜費率 {r['funding']:.4%}"]
     v2 = r.get('v2') or {}
@@ -588,7 +588,7 @@ def notify(venue,symbol,row):
         else: confirmation='未通過'
         missing=', '.join(k for k,v in checks.items() if not v)
         tp1=row['price']+(row['target']-row['price'])*(1.5/RISK_REWARD)
-        message=(f'🔔 BinanceWin V5.5｜{reason}｜{row["direction"]} {row["grade"]} {row["score"]}/100\n'
+        message=(f'🔔 BinanceWin V5.6｜{reason}｜{row["direction"]} {row["grade"]} {row["score"]}/100\n'
                  f'{venue}｜{symbol}｜{tw_time(row["candle"])}\n'
                  f'進場參考 {fmt_price(row["price"])}｜SL {fmt_price(row["stop"])}\n'
                  f'TP1 {fmt_price(tp1)}｜TP2 {fmt_price(row["target"])}\n'
@@ -739,7 +739,8 @@ def scan_once():
             symbols=probe();candles(name,symbols[0],'15m',60);venue=name;break
         except Exception:notes.append(name+' unavailable')
     stats=dict(venue=venue or 'NONE',attempted=0,successful=0,crypto_listed=0,equity_matched=0,equity_missing=EQUITY_SYMBOLS[:],equity_verified=0,equity_unverified=[],candidates=0,watch=0,sent=0,errors=0,notes=notes)
-    stats.update(watch_rows=[], rejection_counts={}, diagnosed=0, v2_demoted=0)
+    stats.update(watch_rows=[], rejection_counts={}, diagnosed=0, v2_demoted=0,
+                 v2_demotion_reasons={})
     # v2 自動降級狀態：每小時由 main() 檢查後寫入 state，這裡讀一次。
     v2_auto_demoted = get_state('v2_auto_demote') == '1'
     if not venue:return stats
@@ -792,6 +793,11 @@ def scan_once():
             stats['v2_demoted']+=apply_v2_gate(
                 rows, stats.get('regime'), btc, candle_age_s,
                 spread_bps=None, auto_demoted=v2_auto_demoted)
+            # 降級原因分布（2026-12-17）：Scan complete 的 JSON 會帶
+            # v2_demotion_reasons，例如 {"data_missing":2,"regime_bull":1}，
+            # 讓 log 能直接看出降級卡在哪道門檻（先前只有總數）。
+            for _code,_n in demotion_reason_counts(rows).items():
+                stats['v2_demotion_reasons'][_code]=stats['v2_demotion_reasons'].get(_code,0)+_n
             # Count each reason at most once per analyzed symbol. These are overlapping counts.
             reasons=set(diagnostics.get('reasons',{'技術資料不足'}))
             strict=next((item for item in rows if item['mode']=='strict'),None)
@@ -861,7 +867,7 @@ def scan_once():
 def status_message(stats,last_error=None):
     now=datetime.now(TZ).strftime('%Y/%m/%d %H:%M 台灣時間')
     rate=100*stats['successful']/stats['attempted'] if stats['attempted'] else 0
-    return (f'📡 BinanceWin V5.5 每小時狀態\n時間：{now}\n行情來源：{stats["venue"]}\n'
+    return (f'📡 BinanceWin V5.6 每小時狀態\n時間：{now}\n行情來源：{stats["venue"]}\n'
             f'去重後掃描：{stats["successful"]}/{stats["attempted"]}（{rate:.0f}%）\n'
             f'加密熱門名單：{stats.get("crypto_listed", 0)}｜指定代號匹配：{stats.get("equity_matched", 0)}/{len(EQUITY_SYMBOLS)}\n'
             f'未匹配：{", ".join(stats.get("equity_missing", [])) or "無"}\n'
@@ -923,14 +929,14 @@ def legacy_daily_report():
         avg=sum(p for _,p in closed)/len(closed)
         result=f'{len(closed)} 筆｜淨正報酬比例 {win:.1%}｜平均 {avg:+.2f}%'
     else: result='尚無已結算訊號'
-    return (f'📊 BinanceWin V5.5 每日模擬報告｜{datetime.now(TZ):%Y/%m/%d}\n'
+    return (f'📊 BinanceWin V5.6 每日模擬報告｜{datetime.now(TZ):%Y/%m/%d}\n'
             f'近24小時：強訊號 {counts.get("強訊號",0)}｜候選 {counts.get("候選訊號",0)}｜觀察 {counts.get("觀察訊號",0)}\n'
             f'近24小時結算：{result}\n未結算：{pending} 筆\n'
             f'歷史強訊號：{v5_summary()}\n模擬不等於實盤，無自動下單。')
 
 def daily_report():
     from backtest import metrics
-    lines=['📊 BinanceWin V5.5 每日研究報告（累計；未含資金費實際結算）']
+    lines=['📊 BinanceWin V5.6 每日研究報告（累計；未含資金費實際結算）']
     with sqlite3.connect(DB) as c:
         groups=c.execute('SELECT DISTINCT mode,exit_mode,grade FROM v53').fetchall()
         ranking=[]
