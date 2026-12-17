@@ -165,7 +165,7 @@ class TestStrongSignalNoDuplicate(unittest.TestCase):
 
     def test_cooldown_written_only_after_telegram(self):
         tg = self.scan_src.find(
-            "telegram(strong_alert_message(symbol, r), kind='strong')")
+            "telegram(strong_alert_message(symbol, r, _paper_block), kind='strong')")
         self.assertGreater(tg, 0)
         set_state = self.scan_src.find('set_state(key,time.time())')
         self.assertGreater(set_state, tg,

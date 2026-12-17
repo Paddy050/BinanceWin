@@ -24,6 +24,14 @@ from merge_backup_once import merge_backup_once
 # Telegram 發送（2026-12-16）：長逾時＋重試＋單行失敗 log，
 # 修整點 ReadTimeoutError 與 traceback 噪音；見 telegram_send.py。
 from telegram_send import TelegramDeliveryError, send_telegram_message
+# 紙上執行層（2026-12-18 使用者授權 Phase 1）：強訊號自動算紙上
+# 倉位與風控、實際行情結算、週檢討；不接交易所 API、不下真單。
+# PAPER_EXEC_ENABLED=0 時本層完全不介入，訊號流程與原版一致；
+# 紙上出錯只寫 warning，絕不拖垮掃描與通知。見 paper_exec.py。
+from paper_exec import (PAPER_EXEC_ENABLED, PAPER_REVIEW_WEEKDAY,
+                        build_weekly_review, init_paper, open_paper_symbols,
+                        open_paper_trade, paper_plan_block, paper_status_line,
+                        plan_paper_trade, settle_paper)
 
 import requests
 import numpy as np
@@ -536,12 +544,14 @@ def _strong_alert_due(last_sent, now_ts, cooldown_min=None):
     return now_ts - last_ts >= cooldown_min * 60
 
 
-def strong_alert_message(symbol, r):
+def strong_alert_message(symbol, r, paper_block=''):
     """v2 強訊號 Telegram 訊息：附市場狀態、預期 R、衍生品確認
     項數與前方空間，讓使用者一眼看到這筆為什麼強。
 
     v2 明細由 v2_gate.apply_v2_gate 附在 r['v2']；沒有明細時
-    （例如舊路徑）只顯示原有欄位，不造假數字。
+    （例如舊路徑）只顯示原有欄位，不造假數字。paper_block 為紙上
+    執行層的計畫區塊（模擬倉位與風控狀態），空字串時訊息與原版
+    完全一致。
     """
     lines = [f"🎯 BinanceWin V5.6｜{symbol} {r['direction']} {r['score']}分",
              f"進場 {r['lo']:.6g}～{r['hi']:.6g}｜SL {r['stop']:.6g}｜TP {r['target']:.6g}",
@@ -557,6 +567,8 @@ def strong_alert_message(symbol, r):
             f"市場狀態 {v2.get('regime_label', '—')}｜預期R {expected_text}"
             f"｜衍生品確認 {v2.get('confirmations', 0)}/3｜空間 {room_text}")
     lines.append(f"狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}")
+    if paper_block:
+        lines.append(paper_block)
     lines.append('僅供研究，不自動下單')
     return '\n'.join(lines)
 
@@ -754,12 +766,30 @@ def scan_once():
         bs='BTC-USDT-SWAP' if venue=='OKX' else 'BTC-USDT'; bh=candles(venue,bs,'1h',110);bf=candles(venue,bs,'4h',110); a=float(macd_hist(bh.close).iloc[-1]);b=float(macd_hist(bf.close).iloc[-1]);btc=1 if a>0 and b>0 else -1 if a<0 and b<0 else 0
     except Exception:notes.append('BTC方向缺失')
     with sqlite3.connect(DB) as c:pending=[x[0] for x in c.execute('SELECT DISTINCT symbol FROM v53 WHERE venue=? AND outcome IS NULL',(venue,))]
+    if PAPER_EXEC_ENABLED:
+        # 紙上持倉的標的也要抓 K 線結算，即使不在本輪熱門名單。
+        try:
+            with sqlite3.connect(DB,timeout=30) as _pc:
+                pending=list(dict.fromkeys(pending+open_paper_symbols(_pc)))
+        except Exception:LOG.warning('paper pending symbols failed')
     stats['regime']='多頭' if btc==1 else '空頭' if btc==-1 else '震盪' if btc==0 else '未知'
     ranked=[]; universe=list(dict.fromkeys(symbols+extras))
     for symbol in list(dict.fromkeys(universe+pending)):
         stats['attempted']+=1
         try:
             d=candles(venue,symbol,'15m',220);settle53(venue,symbol,d);settle_v5(venue,symbol,d)
+            if PAPER_EXEC_ENABLED:
+                # 紙上結算與影子結算共用同一份 15m K 線；紙上出錯
+                # 只寫 warning，不影響掃描與影子結算。
+                try:
+                    _bars=[{'open_ms':int(b.open_ms),'close_ms':int(b.close_ms),
+                            'open':float(b.open),'high':float(b.high),
+                            'low':float(b.low),'close':float(b.close)}
+                           for b in d.itertuples()]
+                    with sqlite3.connect(DB,timeout=30) as _pc:
+                        settle_paper(_pc,venue,symbol,_bars,
+                                     notify=lambda m: telegram(m,kind='paper'))
+                except Exception:LOG.warning('paper settle failed %s',symbol)
             if symbol not in universe:stats['successful']+=1;continue
             h=candles(venue,symbol,'1h',110);f=candles(venue,symbol,'4h',110);m=candles(venue,symbol,'5m',110)
             if min(map(len,(d,h,f,m)))<40 or time.time()*1000-int(d.iloc[-1].close_ms)>MAX_CANDLE_AGE_MIN*60000:raise MarketError('stale/short history')
@@ -847,8 +877,23 @@ def scan_once():
             # （沿用既有 state 冷卻機制，冷卻分鐘數改用 v2 常數）。
             if not _strong_alert_due(last, time.time(), cooldown_min=V2_STRONG_COOLDOWN_MIN):continue
             if in_event_blackout(datetime.now(timezone.utc)):continue
-            telegram(strong_alert_message(symbol, r), kind='strong')
+            # 紙上計畫在通知前算好並附進訊息；紙上出錯不擋通知
+            # （區塊留空、訊息與原版一致）。紙上開倉在 Telegram
+            # 成功後才寫入，通知失敗不開倉。
+            _paper_plan=None;_paper_block=''
+            if PAPER_EXEC_ENABLED:
+                try:
+                    with sqlite3.connect(DB,timeout=30) as _pc:
+                        _paper_plan=plan_paper_trade(_pc,venue,symbol,r)
+                    _paper_block=paper_plan_block(_paper_plan)
+                except Exception:LOG.warning('paper plan failed %s',symbol);_paper_plan=None
+            telegram(strong_alert_message(symbol, r, _paper_block), kind='strong')
             set_state(key,time.time());stats['sent']+=1
+            if _paper_plan is not None and _paper_plan.get('executable'):
+                try:
+                    with sqlite3.connect(DB,timeout=30) as _pc:
+                        open_paper_trade(_pc,venue,symbol,r,_paper_plan)
+                except Exception:LOG.warning('paper open failed %s',symbol)
         except Exception:LOG.warning('alert failed %s',symbol)
         # 2026-12-11 即時通知修正：追蹤佇列與通知脫鉤。舊寫法在這裡
         # 用 queue_tracking() 的回傳值擋 Telegram——同一幣種已有
@@ -867,13 +912,21 @@ def scan_once():
 def status_message(stats,last_error=None):
     now=datetime.now(TZ).strftime('%Y/%m/%d %H:%M 台灣時間')
     rate=100*stats['successful']/stats['attempted'] if stats['attempted'] else 0
-    return (f'📡 BinanceWin V5.6 每小時狀態\n時間：{now}\n行情來源：{stats["venue"]}\n'
+    message=(f'📡 BinanceWin V5.6 每小時狀態\n時間：{now}\n行情來源：{stats["venue"]}\n'
             f'去重後掃描：{stats["successful"]}/{stats["attempted"]}（{rate:.0f}%）\n'
             f'加密熱門名單：{stats.get("crypto_listed", 0)}｜指定代號匹配：{stats.get("equity_matched", 0)}/{len(EQUITY_SYMBOLS)}\n'
             f'未匹配：{", ".join(stats.get("equity_missing", [])) or "無"}\n'
             f'強訊號：{stats["candidates"]}｜候選/觀察：{stats["watch"]}｜已發通知：{stats["sent"]}\n'
             f'單幣錯誤：{stats["errors"]}｜異常：{last_error or "; ".join(stats["notes"]) or "無"}\n'
-            f'追蹤中：{tracking_count()}｜市場：{stats.get("regime","未知")}\n僅供研究，不自動下單。')
+            f'追蹤中：{tracking_count()}｜市場：{stats.get("regime","未知")}')
+    if PAPER_EXEC_ENABLED:
+        # 紙上單行摘要；讀取失敗回傳空字串，狀態訊息照常送出。
+        try:
+            with sqlite3.connect(DB,timeout=30) as _pc:
+                _paper_line=paper_status_line(_pc)
+        except Exception:_paper_line=''
+        if _paper_line:message+='\n'+_paper_line
+    return message+'\n僅供研究，不自動下單。'
 
 def send_hourly_status(stats,last_error=None):
     """Report observations with the existing heartbeat; persist cooldown only after send."""
@@ -987,6 +1040,14 @@ def main():
     init53()
     init_tracking()
     init_signal_log(sqlite3.connect(DB, timeout=30))
+    if PAPER_EXEC_ENABLED:
+        # 紙上層建表（Volume DB 上的新表）；失敗不拖垮 worker，
+        # 紙上功能停用但訊號與通知照常。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _pc:
+                init_paper(_pc)
+            LOG.info('paper execution layer enabled (simulation only)')
+        except Exception: LOG.warning('paper init failed; paper layer disabled this run')
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:
@@ -1059,6 +1120,21 @@ def main():
                 # 印 traceback；last_daily_report_day 未寫，稍後會重試。
                 LOG.warning('Daily report delivery failed; will retry')
             except Exception: LOG.exception('Daily report failed; will retry')
+        # 紙上週檢討：每週 PAPER_REVIEW_WEEKDAY（預設週一，台北）
+        # 的每日報告時段發送一次；以 ISO 週次去重，發送失敗下輪重試。
+        if PAPER_EXEC_ENABLED and local.weekday()==PAPER_REVIEW_WEEKDAY \
+                and local.hour>=DAILY_REPORT_HOUR:
+            _week_key=f"{local.isocalendar()[0]}-W{local.isocalendar()[1]:02d}"
+            if get_state('last_paper_review_week')!=_week_key:
+                try:
+                    with sqlite3.connect(DB,timeout=30) as _pc:
+                        _review=build_weekly_review(_pc)
+                    telegram(_review, kind='paper')
+                    set_state('last_paper_review_week',_week_key)
+                    LOG.info('Paper weekly review sent for %s',_week_key)
+                except TelegramDeliveryError:
+                    LOG.warning('Paper weekly review delivery failed; will retry')
+                except Exception: LOG.exception('Paper weekly review failed; will retry')
         # Heartbeat on UTC hour, rather than 3600s after container boot.
         hour = int(time.time() // 3600)
         if get_state('last_heartbeat_hour') != str(hour):
