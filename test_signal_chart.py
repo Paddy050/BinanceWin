@@ -1,0 +1,340 @@
+"""signal_chart 與 sendPhoto 測試（2026-12-18 圖表層）。
+
+合成 K 線驗證：波段偵測、結構分類（低點抬高／高點降低／
+區間）、趨勢線、分段止盈與結構封頂、caption 內容與長度、
+sendPhoto 重試與 caption 截斷、圖表失敗 fallback 純文字、
+停用時訊息逐字不變（strong_alert_message／build_daily_message
+未被圖表層改動）。
+"""
+import unittest
+
+import signal_chart as sc
+from telegram_send import (CAPTION_LIMIT, TelegramDeliveryError,
+                           send_telegram_photo)
+
+
+def make_candles(closes, spread=0.5):
+    rows = []
+    for c in closes:
+        rows.append({'open': c, 'high': c + spread, 'low': c - spread,
+                     'close': c})
+    return rows
+
+
+def zigzag(points, per=6):
+    """points 為轉折價，線性插值產生 closes。"""
+    closes = []
+    for a, b in zip(points, points[1:]):
+        for i in range(per):
+            closes.append(a + (b - a) * i / per)
+    closes.append(points[-1])
+    return closes
+
+
+class SwingTests(unittest.TestCase):
+    def test_find_swings_basic(self):
+        closes = zigzag([100, 90, 100, 90, 100])
+        rows = make_candles(closes)
+        sh, sl = sc.find_swings([r['high'] for r in rows],
+                                [r['low'] for r in rows])
+        self.assertEqual(len(sl), 2)
+        self.assertEqual(len(sh), 1)
+        self.assertAlmostEqual(sl[0][1], 89.5)
+        self.assertAlmostEqual(sh[0][1], 100.5)
+
+    def test_unconfirmed_tail_not_swing(self):
+        # 最後 SWING_WINDOW 根內的轉折未確認，不應成為波段點。
+        closes = zigzag([100, 90, 100]) + [95, 90]
+        rows = make_candles(closes)
+        sh, sl = sc.find_swings([r['high'] for r in rows],
+                                [r['low'] for r in rows])
+        self.assertTrue(all(i < len(rows) - sc.SWING_WINDOW
+                            for i, _ in sl))
+
+
+class StructureTests(unittest.TestCase):
+    def test_higher_lows_rising(self):
+        # 低點 90→94→97 抬高、高點 100→103→105 抬高 → 上行。
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105, 100, 108],
+                        per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        self.assertTrue(st['higher_lows'])
+        self.assertIn(st['label'], ('趨勢上行', '震盪上行'))
+
+    def test_lower_highs_falling(self):
+        closes = zigzag([100, 110, 100, 106, 96, 102, 92, 98, 88],
+                        per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        self.assertTrue(st['lower_highs'])
+        self.assertIn(st['label'], ('趨勢下行', '震盪下行'))
+
+    def test_range_flat(self):
+        closes = zigzag([100, 98, 100, 98, 100, 98, 100], per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        self.assertEqual(st['label'], '區間震盪')
+
+    def test_trendline_last_two_lows(self):
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105], per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        tl = sc.trendline_points(st, '做多')
+        self.assertIsNotNone(tl)
+        self.assertLess(tl[0][1], tl[1][1])
+        self.assertIsNone(sc.trendline_points(
+            {'swing_lows': [(1, 1.0)]}, '做多'))
+
+    def test_resistance_zone_above_price(self):
+        closes = zigzag([100, 110, 100, 108, 102], per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        z = st['resistance']
+        self.assertIsNotNone(z)
+        self.assertGreater(z['center'], st['last_close'])
+        self.assertLess(z['low'], z['center'])
+        self.assertGreater(z['high'], z['center'])
+
+    def test_narrative_line(self):
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105, 100, 108],
+                        per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        line = sc.narrative_line('CKB-USDT-SWAP', '做多', st)
+        self.assertTrue(line.startswith('#CKB-USDT-SWAP 小時級別呈現'))
+        self.assertIn('低點持續抬高', line)
+
+
+class TargetTests(unittest.TestCase):
+    def test_staged_basic_long(self):
+        tps = sc.staged_targets(100, 95, '做多')
+        self.assertEqual([t[0] for t in tps], ['TP1', 'TP2', 'TP3'])
+        self.assertAlmostEqual(tps[0][1], 105)
+        self.assertAlmostEqual(tps[1][1], 107.5)
+        self.assertAlmostEqual(tps[2][1], 110)
+
+    def test_staged_short(self):
+        tps = sc.staged_targets(100, 105, '做空')
+        self.assertAlmostEqual(tps[0][1], 95)
+        self.assertAlmostEqual(tps[2][1], 90)
+
+    def test_structure_cap(self):
+        # 結構位在 1.2R：TP2/TP3 封頂後去重，只剩 TP1 與封頂段。
+        tps = sc.staged_targets(100, 95, '做多', struct_level=106)
+        self.assertEqual(len(tps), 2)
+        self.assertAlmostEqual(tps[0][1], 105)
+        self.assertAlmostEqual(tps[1][1], 106)
+        self.assertAlmostEqual(tps[1][2], 1.2)
+
+    def test_structure_beyond_2r_no_cap(self):
+        tps = sc.staged_targets(100, 95, '做多', struct_level=120)
+        self.assertEqual(len(tps), 3)
+        self.assertAlmostEqual(tps[2][1], 110)
+
+    def test_invalid_inputs(self):
+        self.assertEqual(sc.staged_targets(None, 95, '做多'), [])
+        self.assertEqual(sc.staged_targets(100, 100, '做多'), [])
+
+
+class CaptionTests(unittest.TestCase):
+    def _r(self):
+        return {'direction': '做多', 'score': 92, 'lo': 99.0,
+                'hi': 101.0, 'price': 100.0, 'stop': 95.0,
+                'target': 110.0, 'adx': 30.0, 'volume': 2.5,
+                'oi': 0.03, 'funding': 0.0001, 'retest': True,
+                'v2': {'expected_r': 0.12, 'room_r': 2.5,
+                       'confirmations': 3, 'regime_label': '震盪'}}
+
+    def test_strong_caption_keeps_risk_fields(self):
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105], per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        tps = sc.staged_targets(100, 95, '做多',
+                                sc.structure_level(st, '做多'))
+        cap = sc.build_strong_caption('BTC-USDT-SWAP', self._r(), st,
+                                      tps, '🧪 紙上執行（模擬）')
+        for needle in ('止損 95', 'TP1', '預期R +0.12', '衍生品確認 3/3',
+                       '🧪 紙上執行', '僅供研究，不自動下單',
+                       '紙上結算以原 2R 目標為準'):
+            self.assertIn(needle, cap)
+
+    def test_candidate_caption(self):
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105], per=5)
+        st = sc.analyze_structure(make_candles(closes))
+        record = {'entry': {'rank': 1, 'symbol': 'ETH-USDT-SWAP',
+                            'r': self._r(),
+                            'info': {'expected_r': 0.05,
+                                     'confidence': 'ok',
+                                     'confirmations': 2,
+                                     'regime_label': '震盪',
+                                     'bull_regime': False}},
+                  'plan': {'executable': True,
+                           'position': {'notional_usdt': 10000,
+                                        'risk_usdt': 25.0,
+                                        'liq_mult': 4.2}}}
+        cap = sc.build_candidate_caption(
+            record, st, sc.staged_targets(100, 95, '做多'))
+        for needle in ('候選層', '止損 95', '強平距離 4.2×止損',
+                       '紙上分開追蹤', '僅供研究，不自動下單'):
+            self.assertIn(needle, cap)
+
+    def test_render_png(self):
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105, 100, 108],
+                        per=8)
+        rows = make_candles(closes)
+        st = sc.analyze_structure(rows)
+        png = sc.render_chart_png(rows, 'BTC-USDT-SWAP', '做多', 100,
+                                  95, sc.staged_targets(100, 95, '做多'),
+                                  st, 'STRONG')
+        self.assertTrue(png.startswith(b'\x89PNG'))
+        self.assertGreater(len(png), 10000)
+
+
+class FakeResponse:
+    def __init__(self, status=200, ok=True):
+        self.status_code = status
+        self._ok = ok
+
+    def json(self):
+        return {'ok': self._ok}
+
+
+class PhotoSendTests(unittest.TestCase):
+    def test_photo_success_and_caption_truncation(self):
+        seen = {}
+
+        def post(url, data=None, files=None, timeout=None):
+            seen['url'] = url
+            seen['caption'] = data['caption']
+            seen['file'] = files['photo']
+            return FakeResponse()
+
+        ok = send_telegram_photo('tok', 'chat', b'pngbytes',
+                                 'x' * 2000, kind='strong', post=post,
+                                 sleep=lambda s: None)
+        self.assertTrue(ok)
+        self.assertIn('sendPhoto', seen['url'])
+        self.assertEqual(len(seen['caption']), CAPTION_LIMIT)
+        self.assertEqual(seen['file'][1], b'pngbytes')
+
+    def test_photo_retry_then_success(self):
+        calls = {'n': 0}
+
+        def post(url, data=None, files=None, timeout=None):
+            calls['n'] += 1
+            if calls['n'] < 3:
+                return FakeResponse(status=502, ok=False)
+            return FakeResponse()
+
+        ok = send_telegram_photo('tok', 'chat', b'p', 'cap',
+                                 post=post, sleep=lambda s: None)
+        self.assertTrue(ok)
+        self.assertEqual(calls['n'], 3)
+
+    def test_photo_4xx_no_retry(self):
+        calls = {'n': 0}
+
+        def post(url, data=None, files=None, timeout=None):
+            calls['n'] += 1
+            return FakeResponse(status=400, ok=False)
+
+        with self.assertRaises(TelegramDeliveryError):
+            send_telegram_photo('tok', 'chat', b'p', 'cap', post=post,
+                                sleep=lambda s: None)
+        self.assertEqual(calls['n'], 1)
+
+
+class WorkerChartPathTests(unittest.TestCase):
+    """worker 附圖路徑：失敗 fallback、caption 超限補發、停用等價。"""
+
+    def setUp(self):
+        import worker
+        self.worker = worker
+        self.sent = []
+        self.photos = []
+        self._orig_tg = worker.telegram
+        self._orig_photo = worker.telegram_photo
+        self._orig_candles = worker.candles
+        worker.telegram = lambda m, kind='notice': self.sent.append(
+            (m, kind)) or True
+        worker.telegram_photo = lambda p, c, kind='notice': \
+            self.photos.append((p, c, kind)) or True
+
+    def tearDown(self):
+        self.worker.telegram = self._orig_tg
+        self.worker.telegram_photo = self._orig_photo
+        self.worker.candles = self._orig_candles
+
+    def _df(self):
+        import pandas as pd
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105, 100, 108],
+                        per=8)
+        return pd.DataFrame(make_candles(closes))
+
+    def test_chart_success_sends_photo(self):
+        w = self.worker
+        w.candles = lambda *a, **k: self._df()
+        r = {'direction': '做多', 'price': 100.0, 'stop': 95.0}
+        ok = w.send_signal_with_chart(
+            'OKX', 'BTC-USDT-SWAP', r,
+            lambda st, tg: ('caption text', 'short'), 'STRONG',
+            'strong', 'fallback text')
+        self.assertTrue(ok)
+        self.assertEqual(len(self.photos), 1)
+        self.assertEqual(self.photos[0][1], 'caption text')
+        self.assertEqual(self.sent, [])
+
+    def test_long_caption_splits(self):
+        w = self.worker
+        w.candles = lambda *a, **k: self._df()
+        r = {'direction': '做多', 'price': 100.0, 'stop': 95.0}
+        long_cap = 'x' * 1500
+        w.send_signal_with_chart(
+            'OKX', 'BTC-USDT-SWAP', r,
+            lambda st, tg: (long_cap, 'short cap'), 'STRONG',
+            'strong', 'fallback text')
+        self.assertEqual(self.photos[0][1], 'short cap')
+        self.assertEqual(self.sent[0][0], long_cap)
+
+    def test_chart_failure_falls_back_to_text(self):
+        w = self.worker
+
+        def boom(*a, **k):
+            raise RuntimeError('no candles')
+
+        w.candles = boom
+        r = {'direction': '做多', 'price': 100.0, 'stop': 95.0}
+        ok = w.send_signal_with_chart(
+            'OKX', 'BTC-USDT-SWAP', r,
+            lambda st, tg: ('cap', 'short'), 'STRONG', 'strong',
+            'fallback text')
+        self.assertTrue(ok)
+        self.assertEqual(self.photos, [])
+        self.assertEqual(self.sent[0][0], 'fallback text')
+
+    def test_photo_failure_falls_back_to_text(self):
+        w = self.worker
+        w.candles = lambda *a, **k: self._df()
+
+        def photo_boom(p, c, kind='notice'):
+            raise TelegramDeliveryError('photo failed')
+
+        w.telegram_photo = photo_boom
+        r = {'direction': '做多', 'price': 100.0, 'stop': 95.0}
+        ok = w.send_signal_with_chart(
+            'OKX', 'BTC-USDT-SWAP', r,
+            lambda st, tg: ('cap', 'short'), 'STRONG', 'strong',
+            'fallback text')
+        self.assertTrue(ok)
+        self.assertEqual(self.sent[0][0], 'fallback text')
+
+    def test_disabled_messages_unchanged(self):
+        # 停用路徑沿用原函式：strong_alert_message 與
+        # build_daily_message 的輸出不含圖表層敘述。
+        w = self.worker
+        r = {'direction': '做多', 'score': 92, 'lo': 99.0, 'hi': 101.0,
+             'price': 100.0, 'stop': 95.0, 'target': 110.0,
+             'adx': 30.0, 'volume': 2.5, 'oi': 0.03,
+             'funding': 0.0001, 'retest': True, 'v2': {}}
+        msg = w.strong_alert_message('BTC-USDT-SWAP', r, '')
+        self.assertTrue(msg.startswith('🎯 BinanceWin V5.6｜'))
+        self.assertNotIn('小時級別呈現', msg)
+        self.assertIn('僅供研究，不自動下單', msg)
+
+
+if __name__ == '__main__':
+    unittest.main()

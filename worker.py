@@ -24,7 +24,8 @@ from v2_gate import (V2_STRONG_COOLDOWN_MIN, apply_v2_gate,
 from merge_backup_once import merge_backup_once
 # Telegram 發送（2026-12-16）：長逾時＋重試＋單行失敗 log，
 # 修整點 ReadTimeoutError 與 traceback 噪音；見 telegram_send.py。
-from telegram_send import TelegramDeliveryError, send_telegram_message
+from telegram_send import (TelegramDeliveryError, send_telegram_message,
+                           send_telegram_photo)
 # 紙上執行層（2026-12-18 使用者授權 Phase 1）：強訊號自動算紙上
 # 倉位與風控、實際行情結算、週檢討；不接交易所 API、不下真單。
 # PAPER_EXEC_ENABLED=0 時本層完全不介入，訊號流程與原版一致；
@@ -43,6 +44,16 @@ from daily_candidates import (DAILY_CANDIDATE_ENABLED,
                               DAILY_CANDIDATE_TOP_N, build_daily_message,
                               init_daily_candidates, record_daily_picks,
                               select_daily_candidates)
+# 訊號圖表與結構敘述（2026-12-18 使用者授權）：強訊號與每日
+# 候選附 1h K 線圖（趨勢線／壓力區／分段止盈）與結構敘述；
+# 圖表失敗 fallback 原純文字訊息，絕不擋強訊號。停用
+# （SIGNAL_CHART_ENABLED=0）時訊息逐字與原版一致。見
+# signal_chart.py。
+from signal_chart import (CHART_CANDLES, CHART_TIMEFRAME,
+                          SIGNAL_CHART_ENABLED, analyze_structure,
+                          build_candidate_caption, build_strong_caption,
+                          narrative_line, render_chart_png,
+                          staged_targets, structure_level)
 
 import requests
 import numpy as np
@@ -510,6 +521,60 @@ def telegram(message, kind='notice'):
     token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
     return send_telegram_message(token, chat, message, kind=kind,
                                  post=HTTP.post)
+
+def telegram_photo(photo_bytes, caption, kind='notice'):
+    # sendPhoto 版 telegram()：重試政策相同，caption 超限由
+    # telegram_send 截斷，完整文字由呼叫端補發。
+    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+    return send_telegram_photo(token, chat, photo_bytes, caption,
+                               kind=kind, post=HTTP.post)
+
+def _chart_caption_split(caption, short_caption):
+    """caption 超過 1024 字時回 (短 caption, 完整文字)，否則
+    (caption, None)。短 caption 由呼叫端給（敘述＋關鍵行）。"""
+    if len(caption) <= 1024:
+        return caption, None
+    return short_caption[:1024], caption
+
+def send_signal_with_chart(venue, symbol, r, caption_builder,
+                           tier_label, kind, fallback_text):
+    """附圖送出訊號；圖表任何一步失敗都 fallback 純文字。
+
+    caption_builder(structure, targets) -> (caption, short_caption)，
+    在結構分析後呼叫，讓敘述與分段止盈用同一份計算結果。
+    流程：抓 1h K 線（沿用 candles()）→ 結構分析 → 繪圖 →
+    sendPhoto。caption 超限時照片帶短 caption、完整文字補發
+    一則；補發失敗只寫 warning（照片已帶敘述與關鍵計畫，
+    視為送達，避免重試造成重複照片）。sendPhoto 最終失敗
+    （重試耗盡）或抓圖／繪圖失敗 → 改送 fallback_text（原
+    純文字訊息）。回傳 True 表示已送達（照片或文字）；文字
+    也失敗時拋 TelegramDeliveryError，呼叫端維持原語意
+    （不寫冷卻、不開紙上倉）。
+    """
+    try:
+        df = candles(venue, symbol, CHART_TIMEFRAME, CHART_CANDLES)
+        structure = analyze_structure(df)
+        targets = staged_targets(r.get('price'), r.get('stop'),
+                                 r.get('direction'),
+                                 structure_level(structure,
+                                                 r.get('direction')))
+        caption, short_caption = caption_builder(structure, targets)
+        photo = render_chart_png(df, symbol, r.get('direction'),
+                                 r.get('price'), r.get('stop'), targets,
+                                 structure, tier_label)
+        cap, followup = _chart_caption_split(caption, short_caption)
+        telegram_photo(photo, cap, kind=kind)
+        if followup:
+            try:
+                telegram(followup, kind=kind)
+            except Exception:
+                LOG.warning('chart caption followup failed %s', symbol)
+        return True
+    except Exception:
+        LOG.warning('signal chart failed, fallback to text %s', symbol)
+    telegram(fallback_text() if callable(fallback_text) else fallback_text,
+             kind=kind)
+    return True
 
 # radar56 在自己的執行緒跑，沿用獨立 Session，避免與主掃描共用
 # 連線池；發送邏輯（逾時／重試／log）與主路徑一致。
@@ -981,7 +1046,20 @@ def scan_once():
                         _paper_plan=plan_paper_trade(_pc,venue,symbol,r)
                     _paper_block=paper_plan_block(_paper_plan)
                 except Exception:LOG.warning('paper plan failed %s',symbol);_paper_plan=None
-            telegram(strong_alert_message(symbol, r, _paper_block), kind='strong')
+            if SIGNAL_CHART_ENABLED:
+                def _strong_caption(structure, targets,
+                                    _sym=symbol, _r=r, _pb=_paper_block):
+                    full = build_strong_caption(_sym, _r, structure,
+                                                targets, _pb)
+                    short = (f"🎯 {_sym} {_r['direction']} 強訊號層\n"
+                             + narrative_line(_sym, _r['direction'],
+                                              structure))
+                    return full, short
+                send_signal_with_chart(
+                    venue, symbol, r, _strong_caption, 'STRONG',
+                    'strong', strong_alert_message(symbol, r, _paper_block))
+            else:
+                telegram(strong_alert_message(symbol, r, _paper_block), kind='strong')
             set_state(key,time.time());stats['sent']+=1
             if _paper_plan is not None and _paper_plan.get('executable'):
                 try:
@@ -1048,8 +1126,35 @@ def maybe_send_daily_candidates():
                 record['paper_status']='blocked'
                 record['block_reason']='plan_error'
         pick_records.append(record)
-    telegram(build_daily_message(today,pick_records,selection),
-             kind='candidate')
+    if SIGNAL_CHART_ENABLED and pick_records:
+        # 附圖路徑：先送表頭，再逐筆照片＋caption（圖表失敗的
+        # 單筆 fallback 該筆純文字 caption）。全部送達後才往下
+        # 開紙上倉與寫去重狀態；任一最終失敗拋出、下一輪重試
+        # （表頭可能重複，屬可接受噪音；紙上倉不會重複開）。
+        telegram(f'📋 今日可操作候選（候選層）｜{today}（台北）\n'
+                 f"共 {len(pick_records)} 檔，逐檔附圖如下。\n"
+                 '候選層歷史期望值低於強訊號層，紙上分開追蹤。\n'
+                 '僅供研究，不自動下單', kind='candidate')
+        for record in pick_records:
+            _entry=record['entry']; _r=_entry.get('r') or {}
+            def _cand_caption(structure, targets, _rec=record):
+                full=build_candidate_caption(_rec, structure, targets)
+                short=(f"📋 {_rec['entry'].get('rank')}. "
+                       f"{_rec['entry'].get('symbol')} "
+                       f"{(_rec['entry'].get('r') or {}).get('direction')}"
+                       '｜候選層\n'
+                       + narrative_line(_rec['entry'].get('symbol'),
+                                        (_rec['entry'].get('r') or {}).get('direction'),
+                                        structure))
+                return full, short
+            send_signal_with_chart(
+                _entry['venue'], _entry['symbol'], _r, _cand_caption,
+                'CANDIDATE', 'candidate',
+                lambda _rec=record: build_daily_message(today, [_rec],
+                                                        selection))
+    else:
+        telegram(build_daily_message(today,pick_records,selection),
+                 kind='candidate')
     for record in pick_records:
         plan=record.get('plan')
         if plan is not None and plan.get('executable'):
@@ -1224,6 +1329,9 @@ def main():
             LOG.info('daily candidate layer enabled (top %s at %02d:00 TPE)',
                      DAILY_CANDIDATE_TOP_N, DAILY_CANDIDATE_HOUR_TPE)
         except Exception: LOG.warning('daily candidate init failed; candidate layer disabled this run')
+    if SIGNAL_CHART_ENABLED:
+        LOG.info('signal chart layer enabled (%s, %s candles)',
+                 CHART_TIMEFRAME, CHART_CANDLES)
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:

@@ -38,27 +38,20 @@ def _retryable_status(status):
     return status is not None and status >= 500
 
 
-def send_telegram_message(token, chat, message, kind='notice', post=None,
-                          sleep=time.sleep, timeout=TG_TIMEOUT,
-                          retry_delays=TG_RETRY_DELAYS):
-    """送一則 Telegram 訊息；成功回 True，失敗拋 TelegramDeliveryError。
+def _deliver(kind, attempt_fn, sleep, retry_delays):
+    """共用重試迴圈：attempt_fn() 回傳 response 物件。
 
-    kind 只用於 log 分類（strong／hourly／explosive／tracking／daily…），
-    不影響訊息內容。
+    重試政策與 sendMessage 相同：timeout／連線錯誤與 HTTP 5xx
+    （含 Telegram error_code >= 500）重試，間隔 retry_delays；
+    4xx 直接失敗。成功回 True，最終失敗寫單行 warning 後拋
+    TelegramDeliveryError。
     """
-    if not token or not chat:
-        LOG.warning('Telegram delivery failed kind=%s attempts=0 '
-                    'error=missing TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID', kind)
-        raise TelegramDeliveryError('Missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID')
-    post = post or requests.post
-    url = f'https://api.telegram.org/bot{token}/sendMessage'
-    payload = {'chat_id': chat, 'text': message}
     attempts = len(retry_delays) + 1
     last_error = 'unknown'
     for i in range(attempts):
         retryable = False
         try:
-            r = post(url, json=payload, timeout=timeout)
+            r = attempt_fn()
         except (requests.Timeout, requests.ConnectionError) as e:
             last_error = f'{type(e).__name__}: {e}'
             retryable = True
@@ -96,3 +89,53 @@ def send_telegram_message(token, chat, message, kind='notice', post=None,
             f'Telegram delivery failed ({kind}): {last_error}')
     # 理論上不會走到這裡（迴圈內必 return 或 raise）。
     raise TelegramDeliveryError(f'Telegram delivery failed ({kind})')
+
+
+def _check_token(token, chat, kind):
+    if not token or not chat:
+        LOG.warning('Telegram delivery failed kind=%s attempts=0 '
+                    'error=missing TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID', kind)
+        raise TelegramDeliveryError('Missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID')
+
+
+def send_telegram_message(token, chat, message, kind='notice', post=None,
+                          sleep=time.sleep, timeout=TG_TIMEOUT,
+                          retry_delays=TG_RETRY_DELAYS):
+    """送一則 Telegram 訊息；成功回 True，失敗拋 TelegramDeliveryError。
+
+    kind 只用於 log 分類（strong／hourly／explosive／tracking／daily…），
+    不影響訊息內容。
+    """
+    _check_token(token, chat, kind)
+    post = post or requests.post
+    url = f'https://api.telegram.org/bot{token}/sendMessage'
+    payload = {'chat_id': chat, 'text': message}
+    return _deliver(kind, lambda: post(url, json=payload, timeout=timeout),
+                    sleep, retry_delays)
+
+
+CAPTION_LIMIT = 1024
+
+
+def send_telegram_photo(token, chat, photo_bytes, caption, kind='notice',
+                        post=None, sleep=time.sleep, timeout=TG_TIMEOUT,
+                        retry_delays=TG_RETRY_DELAYS):
+    """送一張 Telegram 圖片（sendPhoto，multipart 上傳）。
+
+    重試政策與 sendMessage 相同。caption 超過 Telegram 上限
+    1024 字時截斷至上限（完整文字由呼叫端另發一則訊息補齊，
+    見 worker.send_signal_with_chart）。成功回 True，失敗拋
+    TelegramDeliveryError；呼叫端據此 fallback 純文字。
+    """
+    _check_token(token, chat, kind)
+    post = post or requests.post
+    url = f'https://api.telegram.org/bot{token}/sendPhoto'
+    caption = (caption or '')[:CAPTION_LIMIT]
+
+    def attempt():
+        return post(url, data={'chat_id': chat, 'caption': caption},
+                    files={'photo': ('chart.png', photo_bytes,
+                                     'image/png')},
+                    timeout=timeout)
+
+    return _deliver(kind, attempt, sleep, retry_delays)
