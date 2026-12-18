@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sqlite3
 import statistics
@@ -15,6 +16,7 @@ from html import unescape
 from threading import Thread
 from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 LOG = logging.getLogger("radar56")
@@ -424,11 +426,24 @@ def parse_bingx_bars(rows, now_ms):
     return sorted(bars, key=lambda b: b["t"])
 
 
-def fetch_bars(venue, sym, limit=100):
-    """抓某標的最近 limit 根已收盤 1m K 線（標準化 bar dict）。"""
+def _err_desc(e):
+    """錯誤簡述：HTTPError 帶狀態碼（先前只記型別名，429 與其他
+    4xx/5xx 無從分辨，2026-12-18 排查時只能推測）。"""
+    if isinstance(e, HTTPError):
+        return f"HTTPError {e.code}"
+    return type(e).__name__
+
+
+def _fetch_bars_once(venue, sym, limit=100):
     vsym = venue_symbol(venue, sym)
     if venue == "OKX":
-        rows = okx_data("/api/v5/market/history-candles",
+        # 2026-12-18 修復：改用 /market/candles（近期資料端點）。
+        # 舊版用 history-candles，與主掃描 candles() 共用同一
+        # 限流桶（20 req/2s/IP）；主掃描每輪約 148 次請求且自帶
+        # 重試，RADAR56 無重試而被擠掉，seed 順序前段標的
+        # （BTC/ETH/SOL 等）長期抓不到。candles 端點限流桶
+        # 獨立且額度較高（40 req/2s），回傳格式相同。
+        rows = okx_data("/api/v5/market/candles",
                         {"instId": vsym, "bar": "1m", "limit": min(limit, 300)})
         return parse_okx_bars(rows)
     rows = bingx_data("/openApi/swap/v3/quote/klines",
@@ -436,6 +451,39 @@ def fetch_bars(venue, sym, limit=100):
     if not isinstance(rows, list):
         raise ValueError("Unexpected BingX candles")
     return parse_bingx_bars(rows, int(time.time() * 1000))
+
+
+def fetch_bars(venue, sym, limit=100, attempts=3):
+    """抓某標的最近 limit 根已收盤 1m K 線（標準化 bar dict）。
+
+    失敗以 1s／3s 加抖動重試（attempts 次含首次）；全部失敗
+    拋最後一個錯誤，由呼叫端決定逐標的備援或整輪退避。
+    """
+    last = None
+    for i in range(max(1, attempts)):
+        try:
+            return _fetch_bars_once(venue, sym, limit)
+        except Exception as e:
+            last = e
+            if i < attempts - 1:
+                time.sleep((1.0, 3.0)[min(i, 1)] + random.uniform(0, 0.5))
+    raise last
+
+
+def bingx_available():
+    """BingX 有上架的 USDT 永續合約內部代號集合（逐標的備援用）。
+
+    查不到就回空集合：備援只是第二道防線，主源修復才是根本。
+    """
+    try:
+        contracts = bingx_data("/openApi/swap/v2/quote/contracts")
+        if isinstance(contracts, dict):
+            contracts = [contracts]
+        return {canonical_symbol("BingX", x["symbol"]) for x in contracts
+                if x.get("symbol", "").endswith("-USDT")
+                and str(x.get("status", "1")) in ("1", "TRADING")}
+    except Exception:
+        return set()
 
 
 def fetch_book(venue, sym):
@@ -510,36 +558,66 @@ def feed_backoff_s(failures):
 
 
 def _start_feed(db, venue_order):
-    """依序嘗試各資料源：universe＋種子成功才算啟動；全失敗拋最後錯誤。"""
+    """依序嘗試各資料源：universe＋種子成功才算啟動；全失敗拋最後錯誤。
+
+    2026-12-18 修復：seed 併發由 6 降為 3 並靠 fetch_bars 重試，
+    避免啟動突發撞限流；OKX 為主源時，個別標的 seed 失敗且
+    BingX 有上架者，逐標的改由 BingX 種子（sym_venue 記錄），
+    不再等整輪全滅才切換備援。BingX 未上架的標的（股票型
+    永續、XAU 等）只能靠 OKX 重試，失敗照實記錄。
+    回傳 (venue, names, histories, dicts_by_sym, sym_venue)。
+    """
     last = None
     for venue in venue_order:
         try:
             names = market_universe(db, venue)
-            histories, dicts_by_sym = {}, {}
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                tasks = {s: pool.submit(seed, venue, s) for s in names}
-                for sym, f in tasks.items():
-                    try:
-                        histories[sym], dicts_by_sym[sym] = f.result()
-                    except Exception:
-                        histories[sym], dicts_by_sym[sym] = OrderedDict(), []
+            fb_available = bingx_available() if venue == "OKX" else set()
+            histories, dicts_by_sym, sym_venue = {}, {}, {}
+
+            def seed_one(sym):
+                try:
+                    h, d = seed(venue, sym)
+                    return sym, venue, h, d, None
+                except Exception as e:
+                    if sym in fb_available:
+                        try:
+                            h, d = seed("BingX", sym)
+                            return sym, "BingX", h, d, e
+                        except Exception as e2:
+                            return sym, venue, OrderedDict(), [], e2
+                    return sym, venue, OrderedDict(), [], e
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for sym, v, h, d, err in pool.map(seed_one, names):
+                    histories[sym], dicts_by_sym[sym], sym_venue[sym] = h, d, v
+                    if err is not None and d:
+                        LOG.warning("RADAR56 %s seed via %s failed (%s); seeded via %s",
+                                    sym, venue, _err_desc(err), v)
+                    elif err is not None:
+                        LOG.warning("RADAR56 %s seed failed on %s (%s)",
+                                    sym, venue, _err_desc(err))
             seeded = sum(bool(h) for h in histories.values())
             if not seeded:
                 raise ValueError(f"no {venue} symbol seeded")
-            LOG.info("RADAR56 seeded %d/%d futures via %s; starting 1m poll feed", seeded, len(names), venue)
-            return venue, names, histories, dicts_by_sym
+            n_fb = sum(1 for s in names if sym_venue[s] != venue and histories[s])
+            LOG.info("RADAR56 seeded %d/%d futures (primary %s %d, fallback BingX %d, failed %d); starting 1m poll feed",
+                     seeded, len(names), venue, seeded - n_fb, n_fb,
+                     len(names) - seeded)
+            return venue, names, histories, dicts_by_sym, sym_venue
         except Exception as e:
             last = e
-            LOG.warning("RADAR56 %s feed unavailable: %s", venue, type(e).__name__)
+            LOG.warning("RADAR56 %s feed unavailable: %s", venue, _err_desc(e))
     raise last or ValueError("no feed venue available")
 
 
-def _explosive_on_closed_bar(db, send, venue, sym, bar_dict, expl_bars, expl_state):
+def _explosive_on_closed_bar(db, send, venue, sym, bar_dict, expl_bars, expl_state, check=True):
     """爆發通道（影子／觀察模式）：對一根已收盤 1m K 線跑 Stage 1/2。
 
     Stage 1 只發觀察訊息；冷卻／每日上限只在 Telegram 成功發出後
     才登記（2026-12-11 修正，維持不變）。Stage 2 只寫
     signal_features，不發 Telegram、不升為強訊號。
+    check=False 只把 K 線 append 進歷史不跑檢查（歷史回補用，
+    避免對舊 K 線誤發過期 Stage 1）；即時 K 線行為不變。
     """
     from explosive_radar import (
         check_explosive_pullback, check_explosive_trigger,
@@ -555,6 +633,8 @@ def _explosive_on_closed_bar(db, send, venue, sym, bar_dict, expl_bars, expl_sta
         _bars.append(_bar)
         while len(_bars) > 1500:
             _bars.pop(0)
+    if not check:
+        return
     _idx = len(_bars) - 1
     _state = expl_state.get(sym)
     if _state is None:
@@ -605,14 +685,30 @@ def market_loop(db, send):
     expl_state = {}
     attempted = {}
     failures = 0
+
+    def rebuild_explosive(sym, dicts):
+        """標的切換資料源時以新源歷史重建爆發通道狀態，避免
+        兩源成交額尺度混在同一基線；Stage 2 追蹤一併重置。"""
+        if not explosive_enabled:
+            return
+        from explosive_radar import kline_to_bar
+        bars = []
+        for d in dicts:
+            b = kline_to_bar(d)
+            if b is not None:
+                bars.append(b)
+        expl_bars[sym] = bars[-1500:]
+        expl_state.pop(sym, None)
+
     with ThreadPoolExecutor(max_workers=3) as checks:
         queue = {}
         while True:
             try:
-                venue, names, histories, dicts_by_sym = _start_feed(db, venue_order)
+                venue, names, histories, dicts_by_sym, sym_venue = _start_feed(db, venue_order)
                 if failures:
                     LOG.info("RADAR56 feed recovered via %s after %d failed attempt(s)", venue, failures)
                 failures = 0
+                fb_available = bingx_available() if venue == "OKX" else set()
                 last_seen = {}
                 for sym in names:
                     seed_dicts = dicts_by_sym.get(sym) or []
@@ -622,21 +718,63 @@ def market_loop(db, send):
                         merged.update({d["t"]: d for d in seed_dicts})
                         expl_bars[sym] = [merged[t] for t in sorted(merged)][-1500:]
                 warned_syms = set()
+                coverage_logged = None
+                round_no = 0
                 until = time.monotonic() + 900
                 while time.monotonic() < until:
                     round_started = time.monotonic()
+                    round_no += 1
                     round_ok = 0
                     for sym in names:
+                        v = sym_venue.get(sym, venue)
+                        # 備援中的標的每 20 輪試回主源：成功就切回
+                        # 並以主源歷史重建（不混兩源成交額基線）。
+                        if v == "BingX" and venue == "OKX" and round_no % 20 == 0:
+                            try:
+                                back = fetch_bars("OKX", sym, limit=100, attempts=1)
+                            except Exception:
+                                back = []
+                            if back:
+                                sym_venue[sym] = "OKX"
+                                histories[sym] = OrderedDict(
+                                    (d["t"], Bar.from_dict(d)) for d in back)
+                                last_seen[sym] = back[-1]["t"]
+                                rebuild_explosive(sym, back)
+                                LOG.info("RADAR56 %s back on OKX", sym)
+                                round_ok += 1
+                                continue
+                        # 歷史不足 61 根（seed 失敗或剛切換）時抓
+                        # 100 根回補，讓 score() 的 60 根連續基線
+                        # 盡快成立，不必逐根等 60 輪。
+                        limit = 100 if len(histories[sym]) < 61 else 5
                         try:
-                            fresh = fetch_bars(venue, sym, limit=5)
+                            fresh = fetch_bars(v, sym, limit=limit, attempts=2)
                         except Exception as e:
+                            switched = False
+                            if v == "OKX" and sym in fb_available:
+                                try:
+                                    back = fetch_bars("BingX", sym, limit=100, attempts=2)
+                                except Exception:
+                                    back = []
+                                if back:
+                                    sym_venue[sym] = "BingX"
+                                    histories[sym] = OrderedDict(
+                                        (d["t"], Bar.from_dict(d)) for d in back)
+                                    last_seen[sym] = back[-1]["t"]
+                                    rebuild_explosive(sym, back)
+                                    LOG.warning("RADAR56 %s switched to BingX (%s)", sym, _err_desc(e))
+                                    switched = True
+                            if switched:
+                                round_ok += 1
+                                continue
                             if sym not in warned_syms:
-                                LOG.warning("RADAR56 %s %s bars unavailable: %s", venue, sym, type(e).__name__)
+                                LOG.warning("RADAR56 %s %s bars unavailable: %s", v, sym, _err_desc(e))
                                 warned_syms.add(sym)
                             continue
                         warned_syms.discard(sym)
                         round_ok += 1
                         hist = histories[sym]
+                        backfill = limit == 100
                         for d in fresh:
                             if d["t"] <= last_seen[sym]:
                                 continue
@@ -645,11 +783,16 @@ def market_loop(db, send):
                             hist[b.t] = b
                             while len(hist) > 64:
                                 hist.popitem(last=False)
+                            # 回補的舊 K 線只進歷史不跑檢查；只有
+                            # 最新一根（即時）才跑爆發與 score。
+                            live_bar = (not backfill) or d["t"] == fresh[-1]["t"]
                             if explosive_enabled:
                                 try:
-                                    _explosive_on_closed_bar(db, send, venue, sym, d, expl_bars, expl_state)
+                                    _explosive_on_closed_bar(db, send, v, sym, d, expl_bars, expl_state, check=live_bar)
                                 except Exception:
                                     LOG.warning("RADAR56 explosive check failed %s", sym)
+                            if not live_bar:
+                                continue
                             for s, f in list(queue.items()):
                                 if f.done():
                                     del queue[s]
@@ -662,9 +805,15 @@ def market_loop(db, send):
                             hit = score(hist.values(), b, minq, mult)
                             if hit:
                                 attempted[sym] = b.t
-                                queue[sym] = checks.submit(flag, db, send, venue, sym, b, hit, cool, minq, mult, spread)
+                                queue[sym] = checks.submit(flag, db, send, v, sym, b, hit, cool, minq, mult, spread)
                     if names and round_ok == 0:
                         raise ValueError(f"all {venue} symbols failed")
+                    coverage = (sum(1 for s in names if len(histories[s]) >= 61),
+                                sum(1 for s in names if sym_venue.get(s, venue) == "BingX"))
+                    if coverage != coverage_logged:
+                        coverage_logged = coverage
+                        LOG.info("RADAR56 coverage %d/%d scoreable (BingX fallback %d)",
+                                 coverage[0], len(names), coverage[1])
                     time.sleep(max(1, poll_s - (time.monotonic() - round_started)))
             except Exception as e:
                 failures += 1

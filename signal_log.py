@@ -414,10 +414,14 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
     candle_age_s = (time.time() * 1000 - t) / 1000.0
     if math.isfinite(candle_age_s) and candle_age_s >= 0:
         ages["candle_age_s"] = round(candle_age_s, 1)
-    for key in ("oi_age_s", "funding_age_s"):
+    for key in ("oi_age_s", "funding_age_s", "oi_1h_baseline_age_s"):
         age = _finite_float(r.get(key))
         if age is not None and age >= 0:
             ages[key] = round(age, 1)
+    # OI 抓取失敗改用 oi53 最新一筆時，worker 會標記 oi_stale=1，
+    # 與 oi_age_s（該筆實際年齡）一起記錄，不假裝是即時資料。
+    if r.get("oi_stale"):
+        ages["oi_stale"] = 1
 
     # 具名欄位寫入：既有資料庫經 ALTER TABLE 補欄位後，欄位順序與
     # 新建表不同，位置寫入會錯欄；具名寫入不受欄位順序影響。
@@ -649,6 +653,12 @@ def health_check(conn, now_ms=None):
         rows_last_24h    過去 24 小時寫入筆數
         missing_oi       OI 缺資料筆數（oi_change IS NULL）
         missing_funding  資金費率缺資料筆數
+        oi_complete_pct_last_hour    過去 1 小時新列中 oi_change
+            非 NULL 的百分比（0~100；該小時無新列時 None）。
+            2026-12-18 新增，讓 OI 管線修復的驗收標準
+            （新列完整率 ≥95%）能直接由每小時 health log 量測，
+            不必再用累計 missing_oi 差分推算。
+        oi24h_complete_pct_last_hour 同上，oi_change_24h 版本。
 
     表不存在或查詢失敗時回傳全 0／None，不拋錯，健康檢查不能拖垮 worker。
     """
@@ -660,6 +670,8 @@ def health_check(conn, now_ms=None):
         "rows_last_24h": 0,
         "missing_oi": 0,
         "missing_funding": 0,
+        "oi_complete_pct_last_hour": None,
+        "oi24h_complete_pct_last_hour": None,
     }
     try:
         row = conn.execute(
@@ -677,6 +689,15 @@ def health_check(conn, now_ms=None):
         result["rows_last_hour"] = int(conn.execute(
             "SELECT COUNT(*) FROM signal_features WHERE created_utc >= ?",
             (hour_ago,)).fetchone()[0] or 0)
+        if result["rows_last_hour"]:
+            oi_ok, oi24_ok = conn.execute(
+                "SELECT SUM(oi_change IS NOT NULL), "
+                "SUM(oi_change_24h IS NOT NULL) FROM signal_features "
+                "WHERE created_utc >= ?", (hour_ago,)).fetchone()
+            result["oi_complete_pct_last_hour"] = round(
+                100.0 * int(oi_ok or 0) / result["rows_last_hour"], 1)
+            result["oi24h_complete_pct_last_hour"] = round(
+                100.0 * int(oi24_ok or 0) / result["rows_last_hour"], 1)
         result["rows_last_24h"] = int(conn.execute(
             "SELECT COUNT(*) FROM signal_features WHERE created_utc >= ?",
             (day_ago,)).fetchone()[0] or 0)

@@ -124,10 +124,11 @@ class FeedFallbackTest(unittest.TestCase):
 
         with mock.patch.object(radar56, "market_universe", fake_universe), \
              mock.patch.object(radar56, "seed", fake_seed):
-            venue, names, histories, dicts = radar56._start_feed(self.db, ["OKX", "BingX"])
+            venue, names, histories, dicts, sym_venue = radar56._start_feed(self.db, ["OKX", "BingX"])
         self.assertEqual(venue, "BingX")
         self.assertEqual(names, ["ETHUSDT"])
         self.assertTrue(histories["ETHUSDT"])
+        self.assertEqual(sym_venue["ETHUSDT"], "BingX")
 
     def test_start_feed_raises_when_all_venues_fail(self):
         def fake_universe(db, venue):
@@ -135,6 +136,100 @@ class FeedFallbackTest(unittest.TestCase):
         with mock.patch.object(radar56, "market_universe", fake_universe):
             with self.assertRaises(ValueError):
                 radar56._start_feed(self.db, ["OKX", "BingX"])
+
+
+class PipelineRepairTest(unittest.TestCase):
+    """2026-12-18 修復：candles 端點、重試、逐標的 BingX 備援。"""
+
+    def setUp(self):
+        fd, self.db = tempfile.mkstemp(suffix=".sqlite3")
+        os.close(fd)
+        radar56.init(self.db)
+
+    def tearDown(self):
+        os.unlink(self.db)
+
+    def test_fetch_bars_uses_candles_endpoint_not_history(self):
+        seen = {}
+
+        def fake(url, params=None, html=False):
+            seen["url"] = url
+            return {"code": "0", "data": [okx_candle(60000)]}
+
+        with mock.patch.object(radar56, "get", fake):
+            bars = radar56.fetch_bars("OKX", "BTCUSDT", limit=5)
+        self.assertIn("/api/v5/market/candles", seen["url"])
+        self.assertNotIn("history-candles", seen["url"])
+        self.assertEqual(len(bars), 1)
+
+    def test_fetch_bars_retries_then_succeeds(self):
+        calls = {"n": 0}
+
+        def flaky(url, params=None, html=False):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OSError("boom")
+            return {"code": "0", "data": [okx_candle(60000)]}
+
+        with mock.patch.object(radar56, "get", flaky), \
+             mock.patch.object(radar56.time, "sleep", lambda s: None):
+            bars = radar56.fetch_bars("OKX", "BTCUSDT", limit=5)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len(bars), 1)
+
+    def test_fetch_bars_raises_after_attempts(self):
+        def down(url, params=None, html=False):
+            raise OSError("down")
+
+        with mock.patch.object(radar56, "get", down), \
+             mock.patch.object(radar56.time, "sleep", lambda s: None):
+            with self.assertRaises(OSError):
+                radar56.fetch_bars("OKX", "BTCUSDT", limit=5, attempts=2)
+
+    def test_err_desc_includes_http_status(self):
+        from urllib.error import HTTPError
+        e = HTTPError("https://x", 429, "Too Many", None, None)
+        self.assertEqual(radar56._err_desc(e), "HTTPError 429")
+        self.assertEqual(radar56._err_desc(ValueError("x")), "ValueError")
+
+    def test_seed_falls_back_per_symbol_to_bingx(self):
+        from collections import OrderedDict
+        bar = {"t": 60000, "o": 1, "h": 2, "l": 0.5, "c": 1.5, "q": 10}
+
+        def fake_seed(venue, sym):
+            if venue == "OKX" and sym == "BTCUSDT":
+                raise OSError("throttled")
+            return OrderedDict([(60000, radar56.Bar.from_dict(bar))]), [bar]
+
+        with mock.patch.object(radar56, "market_universe",
+                               lambda db, v: ["BTCUSDT", "NVDAUSDT"]), \
+             mock.patch.object(radar56, "seed", fake_seed), \
+             mock.patch.object(radar56, "bingx_available",
+                               lambda: {"BTCUSDT"}):
+            venue, names, histories, dicts, sym_venue = radar56._start_feed(
+                self.db, ["OKX", "BingX"])
+        self.assertEqual(venue, "OKX")
+        self.assertEqual(sym_venue["BTCUSDT"], "BingX")
+        self.assertEqual(sym_venue["NVDAUSDT"], "OKX")
+        self.assertTrue(histories["BTCUSDT"])
+
+    def test_seed_failure_without_bingx_listing_stays_failed(self):
+        from collections import OrderedDict
+        bar = {"t": 60000, "o": 1, "h": 2, "l": 0.5, "c": 1.5, "q": 10}
+
+        def fake_seed(venue, sym):
+            if sym == "NVDAUSDT":
+                raise OSError("throttled")
+            return OrderedDict([(60000, radar56.Bar.from_dict(bar))]), [bar]
+
+        with mock.patch.object(radar56, "market_universe",
+                               lambda db, v: ["BTCUSDT", "NVDAUSDT"]), \
+             mock.patch.object(radar56, "seed", fake_seed), \
+             mock.patch.object(radar56, "bingx_available", lambda: set()):
+            venue, names, histories, dicts, sym_venue = radar56._start_feed(
+                self.db, ["OKX", "BingX"])
+        self.assertFalse(histories["NVDAUSDT"])
+        self.assertTrue(histories["BTCUSDT"])
 
 
 class BookTest(unittest.TestCase):

@@ -693,10 +693,43 @@ def init53():
         c.execute("CREATE TABLE IF NOT EXISTS oi53 (venue TEXT,symbol TEXT,t INTEGER,oi REAL,PRIMARY KEY(venue,symbol,t))")
         c.execute("CREATE TABLE IF NOT EXISTS funding53 (venue TEXT,symbol TEXT,t INTEGER,rate REAL,PRIMARY KEY(venue,symbol,t))")
 
-def derivatives(venue,symbol,t):
-    """回傳 (oi_1h, funding, oi_24h, funding_pctile_7d)。
+OI_STALE_MAX_S = float(os.getenv('OI_STALE_MAX_S', '1800'))
 
-    oi_1h：與約 1 小時前 oi53 紀錄的變化比率（舊行為，不變）。
+def _fetch_oi(venue,symbol):
+    if venue=='OKX':
+        x=okx_get('/api/v5/public/open-interest',{'instType':'SWAP','instId':symbol})[0]
+        return float(x['oi']),int(x['ts'])
+    x=bingx_get('/openApi/swap/v2/quote/openInterest',{'symbol':symbol})
+    return float(x['openInterest']),int(time.time()*1000)
+
+def _oi_changes(c,venue,symbol,stamp,value):
+    """由 oi53 歷史算 (oi_1h, oi_24h, oi_1h_baseline_age_s)。
+
+    oi_1h 基準：在 [30,120] 分鐘前範圍內取最接近 60 分鐘前的一筆，
+    並回傳基準的實際年齡秒數供記錄。2026-12-18 修復：舊窗
+    [60,75] 分鐘太窄，單次輪詢失敗、標的被 K 線檢查跳過或容器
+    重啟間隔都會讓整窗失效（首夜檢查新列 OI 完整率全期 85.9%）；
+    新窗容忍 1-2 次漏抓與短重啟，基準年齡照實記錄在
+    feature_ages，不假裝恰好 1 小時。
+    oi_24h 基準：[23,25] 小時前最接近 24 小時前一筆（不變）。
+    找不到基準就回傳 None，絕不拿其他時間尺度的值假裝。
+    """
+    oi_1h=oi_24h=baseline_age_s=None
+    base=c.execute('SELECT t,oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY ABS(t-?) LIMIT 1',
+                   (venue,symbol,stamp-7200000,stamp-1800000,stamp-3600000)).fetchone()
+    if base and base[1] and base[1]>0:
+        oi_1h=value/base[1]-1
+        baseline_age_s=(stamp-base[0])/1000.0
+    old24=c.execute('SELECT oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY ABS(t-?) LIMIT 1',
+                    (venue,symbol,stamp-90000000,stamp-82800000,stamp-86400000)).fetchone()
+    if old24 and old24[0]>0:oi_24h=value/old24[0]-1
+    return oi_1h,oi_24h,baseline_age_s
+
+def derivatives(venue,symbol,t):
+    """回傳 (oi_1h, funding, oi_24h, funding_pctile_7d, ages)。
+
+    oi_1h：與約 1 小時前 oi53 紀錄的變化比率（基準窗與年齡
+        記錄見 _oi_changes）。
     oi_24h：與約 24 小時前最近一筆 oi53 紀錄的變化比率；沒有
         24 小時前的紀錄就回傳 None，絕不拿 1 小時的值假裝是 24 小時。
     funding_pctile_7d：當前資金費率在過去 7 天 funding53 紀錄裡的
@@ -706,22 +739,40 @@ def derivatives(venue,symbol,t):
     2026-12-16 影子精進：多回傳 ages dict（oi_age_s / funding_age_s，
     資料時間與現在的延遲秒數），供 signal_features 記錄數據新鮮度；
     拿不到時間就缺該鍵，不造假。
+
+    2026-12-18 OI 管線修復：抓取失敗先短暫重試一次；仍失敗時改用
+    oi53 最新一筆（年齡 ≤ OI_STALE_MAX_S，預設 1800 秒）計算變化，
+    ages 標記 oi_stale=1 且 oi_age_s 為該筆實際年齡；太舊或無紀錄
+    就維持 None，v2 數據門檻照常擋下（修供給端，不放寬門檻）。
     """
     oi=funding=oi_24h=funding_pctile=None
     ages={}
     try:
-        if venue=='OKX':
-            x=okx_get('/api/v5/public/open-interest',{'instType':'SWAP','instId':symbol})[0]; value=float(x['oi']); stamp=int(x['ts'])
-        else:
-            x=bingx_get('/openApi/swap/v2/quote/openInterest',{'symbol':symbol});value=float(x['openInterest']);stamp=int(time.time()*1000)
+        try:
+            value,stamp=_fetch_oi(venue,symbol)
+        except Exception:
+            time.sleep(2)
+            value,stamp=_fetch_oi(venue,symbol)
         with sqlite3.connect(DB) as c:
-            old=c.execute('SELECT oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY t DESC LIMIT 1',(venue,symbol,stamp-4500000,stamp-3600000)).fetchone()
             c.execute('INSERT OR IGNORE INTO oi53 VALUES(?,?,?,?)',(venue,symbol,stamp,value))
-            old24=c.execute('SELECT oi FROM oi53 WHERE venue=? AND symbol=? AND t BETWEEN ? AND ? ORDER BY ABS(t-?) LIMIT 1',(venue,symbol,stamp-90000000,stamp-82800000,stamp-86400000)).fetchone()
-        if old and old[0]>0:oi=value/old[0]-1
-        if old24 and old24[0]>0:oi_24h=value/old24[0]-1
+            oi,oi_24h,baseline_age_s=_oi_changes(c,venue,symbol,stamp,value)
         ages['oi_age_s']=max(0.0,(time.time()*1000-stamp)/1000.0)
-    except Exception: LOG.warning('OI unavailable %s',symbol)
+        if baseline_age_s is not None:ages['oi_1h_baseline_age_s']=baseline_age_s
+    except Exception:
+        try:
+            with sqlite3.connect(DB) as c:
+                last=c.execute('SELECT t,oi FROM oi53 WHERE venue=? AND symbol=? ORDER BY t DESC LIMIT 1',(venue,symbol)).fetchone()
+                age_s=(time.time()*1000-last[0])/1000.0 if last else None
+                if last and last[1] and last[1]>0 and age_s<=OI_STALE_MAX_S:
+                    oi,oi_24h,baseline_age_s=_oi_changes(c,venue,symbol,last[0],last[1])
+                    ages['oi_age_s']=max(0.0,age_s);ages['oi_stale']=1
+                    if baseline_age_s is not None:ages['oi_1h_baseline_age_s']=baseline_age_s
+                    LOG.warning('OI fetch failed %s; using last-good age %.0fs',symbol,age_s)
+                elif last:
+                    LOG.warning('OI unavailable %s (last-good too old %.0fs)',symbol,age_s)
+                else:
+                    LOG.warning('OI unavailable %s',symbol)
+        except Exception: LOG.warning('OI unavailable %s',symbol)
     try:
         if venue=='OKX':funding=float(okx_get('/api/v5/public/funding-rate',{'instId':symbol})[0]['fundingRate'])
         else:funding=float(bingx_get('/openApi/swap/v2/quote/premiumIndex',{'symbol':symbol})['lastFundingRate'])
@@ -832,6 +883,8 @@ def scan_once():
                 r['oi_change_24h'] = oi_24h
                 r['funding_pctile_7d'] = funding_pctile
                 r['oi_age_s'] = deriv_ages.get('oi_age_s')
+                r['oi_1h_baseline_age_s'] = deriv_ages.get('oi_1h_baseline_age_s')
+                r['oi_stale'] = deriv_ages.get('oi_stale')
                 r['funding_age_s'] = deriv_ages.get('funding_age_s')
                 r['atr_pctile'] = atr_pctile
             # v2 主設定：既有強訊號再過五道門檻，未過關降級為觀察
