@@ -7,12 +7,14 @@ polling），Telegram 只能推播、不能收指令。手動否決因此走資�
 執行皆可；DB 路徑沿用 db_path.resolve_db_path()。
 
 用法：
-  python paper_cli.py veto BTC-USDT-SWAP 偏多      # 否決下一筆該標的同方向紙上交易
-  python paper_cli.py veto-all                    # 否決下一筆任意紙上交易
-  python paper_cli.py list                        # 列出未消費否決與紙上持倉
+  python paper_cli.py veto BTC-USDT-SWAP 偏多      # 否決下一筆該標的同方向紙上交易（強訊號層）
+  python paper_cli.py veto BTC-USDT-SWAP 偏多 --tier candidate  # 否決候選層
+  python paper_cli.py veto BTC-USDT-SWAP 偏多 --tier all        # 兩層都否決
+  python paper_cli.py veto-all                    # 否決下一筆任意紙上交易（兩層）
+  python paper_cli.py list                        # 列出未消費否決與紙上持倉（含層級）
   python paper_cli.py close 3                     # 以 OKX 即時價手動結算紙上持倉 #3
   python paper_cli.py close 3 --price 123.45      # 以指定價格結算
-  python paper_cli.py status                      # 今日／當月風控狀態（雙口徑）
+  python paper_cli.py status                      # 今日／當月風控狀態（合計＋分層）
 """
 import argparse
 import sqlite3
@@ -20,7 +22,8 @@ import sys
 from datetime import datetime, timezone
 
 from db_path import resolve_db_path
-from paper_exec import (init_paper, register_veto, risk_state,
+from paper_exec import (TIER_CANDIDATE, TIER_STRONG, TIER_ZH, init_paper,
+                        register_veto, risk_state,
                         close_paper_trade_manual, REASON_ZH)
 
 
@@ -50,7 +53,10 @@ def main(argv=None):
     p_veto.add_argument('symbol')
     p_veto.add_argument('direction', choices=['偏多', '偏空'])
     p_veto.add_argument('--venue', default='OKX')
-    sub.add_parser('veto-all', help='否決下一筆任意紙上交易')
+    p_veto.add_argument('--tier', default=TIER_STRONG,
+                        choices=[TIER_STRONG, TIER_CANDIDATE, 'all'],
+                        help='否決哪一層（預設強訊號層；all=兩層）')
+    sub.add_parser('veto-all', help='否決下一筆任意紙上交易（兩層）')
     sub.add_parser('list', help='列出未消費否決與紙上持倉')
     p_close = sub.add_parser('close', help='手動結算紙上持倉')
     p_close.add_argument('trade_id', type=int)
@@ -61,27 +67,33 @@ def main(argv=None):
     conn = _conn()
     now = datetime.now(timezone.utc)
     if args.cmd == 'veto':
+        tier = '*' if args.tier == 'all' else args.tier
         vid = register_veto(conn, args.venue, args.symbol, args.direction,
-                            now, note='cli')
+                            now, note='cli', tier=tier)
+        tier_text = '兩層' if tier == '*' else TIER_ZH.get(tier, tier)
         print(f'已登記否決 #{vid}：{args.venue} {args.symbol} {args.direction}'
-              '（下一筆符合的強訊號將不開紙上倉）')
+              f'（{tier_text}下一筆符合者將不開紙上倉）')
     elif args.cmd == 'veto-all':
-        vid = register_veto(conn, '*', '*', '*', now, note='cli veto-all')
-        print(f'已登記全域否決 #{vid}：下一筆任意紙上交易將不開倉')
+        vid = register_veto(conn, '*', '*', '*', now, note='cli veto-all',
+                            tier='*')
+        print(f'已登記全域否決 #{vid}：下一筆任意紙上交易（兩層）將不開倉')
     elif args.cmd == 'list':
         vetoes = conn.execute(
-            'SELECT id, venue, symbol, direction, created_utc FROM paper_veto '
-            'WHERE consumed_utc IS NULL ORDER BY id').fetchall()
+            'SELECT id, venue, symbol, direction, created_utc, tier '
+            'FROM paper_veto WHERE consumed_utc IS NULL ORDER BY id'
+        ).fetchall()
         print('未消費否決：' + ('' if vetoes else '無'))
         for v in vetoes:
-            print(f'  #{v[0]} {v[1]} {v[2]} {v[3]} 登記於 {v[4]}')
+            print(f'  #{v[0]} {v[1]} {v[2]} {v[3]}'
+                  f'（{TIER_ZH.get(v[5], v[5])}）登記於 {v[4]}')
         trades = conn.execute(
             'SELECT id, venue, symbol, direction, entry, stop, target, '
-            "risk_usdt, opened_utc FROM paper_trades WHERE status='OPEN' "
-            'ORDER BY id').fetchall()
+            "risk_usdt, opened_utc, tier FROM paper_trades "
+            "WHERE status='OPEN' ORDER BY id").fetchall()
         print('紙上持倉：' + ('' if trades else '無'))
         for t in trades:
-            print(f'  #{t[0]} {t[1]} {t[2]} {t[3]} 進場 {t[4]} SL {t[5]} '
+            print(f'  #{t[0]} {t[1]} {t[2]} {t[3]}'
+                  f'（{TIER_ZH.get(t[9], t[9])}）進場 {t[4]} SL {t[5]} '
                   f'TP {t[6]} 風險 {t[7]:.1f} USDT 開於 {t[8]}')
     elif args.cmd == 'close':
         row = conn.execute(
@@ -96,10 +108,16 @@ def main(argv=None):
               f"淨 {result['net_r']:+.2f}R｜損益 {result['pnl_usdt']:+,.1f} USDT")
     elif args.cmd == 'status':
         state = risk_state(conn, now)
-        print(f"今日 {state['today_r']:+.2f}R｜本月淨 "
+        print(f"合計：今日 {state['today_r']:+.2f}R｜本月淨 "
               f"{state['month_net_usdt']:+,.0f} USDT／毛虧 "
               f"{state['month_gross_loss_usdt']:,.0f} USDT｜持倉 "
               f"{state['open_count']} 筆")
+        for tier in (TIER_STRONG, TIER_CANDIDATE):
+            tier_state = state['tiers'][tier]
+            print(f"{TIER_ZH[tier]}：今日 {tier_state['today_r']:+.2f}R"
+                  f"｜本月淨 {tier_state['month_net_usdt']:+,.0f} USDT"
+                  f"／毛虧 {tier_state['month_gross_loss_usdt']:,.0f} USDT"
+                  f"｜持倉 {tier_state['open_count']} 筆")
         if state['liq_cooloff_until'] is not None and now < state['liq_cooloff_until']:
             print(f"紙上強平冷靜期至 {state['liq_cooloff_until'].isoformat()}")
     return 0

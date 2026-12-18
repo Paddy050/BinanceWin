@@ -27,6 +27,13 @@
 24 小時到期以最後一根收盤價結算。資金費以進場時訊號的
 funding_rate 按持有跨過的完整 8 小時期數估算（文件化近似，
 不是交易所實際結算值）。
+
+兩層（2026-12-18 使用者授權新增每日候選層）：強訊號層
+（tier='strong'，v2 全門檻）與候選層（tier='candidate'，
+每日排名挑選，見 daily_candidates.py）共用本引擎，DB／Telegram／
+週檢討全程分開標示與結算。候選層每筆風險較低、牛市減半；
+單日停手分層計算（合計 -3R 兩層都停），月上限與同方向上限
+兩層合計。兩層各自累積 100 筆已結算後分開判定邊際，不混合。
 """
 import math
 import os
@@ -87,6 +94,21 @@ PAPER_VETO_WINDOW_MIN = _env_int('PAPER_VETO_WINDOW_MIN', 1440)
 # 週檢討發送星期（0=週一，台北時間）。
 PAPER_REVIEW_WEEKDAY = _env_int('PAPER_REVIEW_WEEKDAY', 0)
 
+# --- 每日候選層（2026-12-18 使用者授權新增） -------------------------------
+# 兩層分開記帳：強訊號層（v2 全門檻，風險 PAPER_RISK_PCT）與候選層
+# （每日排名前 N 的可操作標的，較輕門檻，見 daily_candidates.py）。
+# 候選層每筆風險較低；牛市狀態不隱藏候選，但紙上風險減半並在訊息
+# 標示（誠實靠標示與分開結算，不靠把標的藏起來）。
+TIER_STRONG = 'strong'
+TIER_CANDIDATE = 'candidate'
+TIER_ZH = {TIER_STRONG: '強訊號層', TIER_CANDIDATE: '候選層'}
+PAPER_CANDIDATE_RISK_PCT = _env_float('PAPER_CANDIDATE_RISK_PCT', 0.25)
+PAPER_CANDIDATE_BULL_RISK_MULT = _env_float('PAPER_CANDIDATE_BULL_RISK_MULT', 0.5)
+# 兩層合計單日停手線：任一層達 PAPER_DAILY_STOP_R（-2R）只停該層；
+# 合計達此值（預設 -3R）兩層都停。月上限 500 雙口徑則兩層合計計算
+# （候選層損益計入同一月上限），同方向持倉上限兩層合計計算。
+PAPER_COMBINED_DAILY_STOP_R = _env_float('PAPER_COMBINED_DAILY_STOP_R', -3.0)
+
 # 否決／阻擋原因碼（機器可讀，週檢討據此計數）。
 REASON_DAILY_STOP = 'daily_stop'
 REASON_MONTHLY_CAP_NET = 'monthly_cap_net'
@@ -98,9 +120,11 @@ REASON_LIQ_DISTANCE = 'liquidation_distance'
 REASON_TOO_SMALL = 'position_too_small'
 REASON_VETO = 'manual_veto'
 REASON_BAD_SIGNAL = 'bad_signal_geometry'
+REASON_DAILY_STOP_COMBINED = 'daily_stop_combined'
 
 REASON_ZH = {
     REASON_DAILY_STOP: '單日紙上虧損已達停手線',
+    REASON_DAILY_STOP_COMBINED: '兩層合計單日紙上虧損已達停手線',
     REASON_MONTHLY_CAP_NET: '本月紙上淨虧損已達 500 USDT 上限（淨額口徑）',
     REASON_MONTHLY_CAP_GROSS: '本月紙上毛虧損已達 500 USDT 上限（毛額口徑）',
     REASON_MAX_SAME_DIR: '同方向紙上持倉已達上限',
@@ -114,8 +138,26 @@ REASON_ZH = {
 
 
 # --- 資料表 ---------------------------------------------------------------
+def _ensure_tier_column(conn, table):
+    """既有 DB 遷移：paper 表補 tier 欄（舊列預設 'strong'）。
+
+    新 DB 的 CREATE 已含 tier；舊 DB（候選層上線前建立）以
+    ALTER TABLE 補欄，DEFAULT 'strong' 使既有列自動歸強訊號層，
+    與上線前行為一致。
+    """
+    cols = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+    if cols and 'tier' not in cols:
+        conn.execute(
+            f"ALTER TABLE {table} ADD COLUMN tier TEXT DEFAULT 'strong'")
+
+
 def init_paper(conn):
-    """建紙上層資料表（migration-safe，CREATE TABLE IF NOT EXISTS）。"""
+    """建紙上層資料表（migration-safe，CREATE TABLE IF NOT EXISTS）。
+
+    候選層（2026-12-18）起所有 paper 表含 tier 欄（'strong'／
+    'candidate'）；既有 DB 由 _ensure_tier_column 補欄，舊列
+    預設 'strong'。
+    """
     conn.execute(
         'CREATE TABLE IF NOT EXISTS paper_trades ('
         'id INTEGER PRIMARY KEY AUTOINCREMENT,'
@@ -128,20 +170,27 @@ def init_paper(conn):
         "status TEXT DEFAULT 'OPEN', outcome TEXT,"
         'exit_price REAL, exit_ms INTEGER, gross_r REAL, net_r REAL,'
         'pnl_usdt REAL, fees_usdt REAL, slippage_usdt REAL,'
-        'funding_usdt REAL, opened_utc TEXT, closed_utc TEXT, note TEXT)')
+        'funding_usdt REAL, opened_utc TEXT, closed_utc TEXT, note TEXT,'
+        "tier TEXT DEFAULT 'strong')")
     conn.execute(
         'CREATE TABLE IF NOT EXISTS paper_attempts ('
         'id INTEGER PRIMARY KEY AUTOINCREMENT,'
         'venue TEXT, symbol TEXT, direction TEXT, signal_t INTEGER,'
-        'action TEXT, reason TEXT, detail TEXT, created_utc TEXT)')
+        'action TEXT, reason TEXT, detail TEXT, created_utc TEXT,'
+        "tier TEXT DEFAULT 'strong')")
     conn.execute(
         'CREATE TABLE IF NOT EXISTS paper_veto ('
         'id INTEGER PRIMARY KEY AUTOINCREMENT,'
         'venue TEXT, symbol TEXT, direction TEXT,'
-        'created_utc TEXT, consumed_utc TEXT, note TEXT)')
+        'created_utc TEXT, consumed_utc TEXT, note TEXT,'
+        "tier TEXT DEFAULT 'strong')")
     conn.execute(
         'CREATE TABLE IF NOT EXISTS paper_risk_state ('
-        'key TEXT PRIMARY KEY, value TEXT, updated_utc TEXT)')
+        'key TEXT PRIMARY KEY, value TEXT, updated_utc TEXT,'
+        "tier TEXT DEFAULT 'strong')")
+    for table in ('paper_trades', 'paper_attempts', 'paper_veto',
+                  'paper_risk_state'):
+        _ensure_tier_column(conn, table)
     conn.commit()
 
 
@@ -281,21 +330,34 @@ def estimate_costs_r(stop_dist_pct, funding_rate=None, direction='偏多',
 # --- 風控狀態（由 paper_trades 衍生，台北日／月界線） ----------------------
 def _settled_rows(conn):
     return conn.execute(
-        "SELECT direction, net_r, pnl_usdt, closed_utc, outcome "
+        "SELECT direction, net_r, pnl_usdt, closed_utc, outcome, tier "
         "FROM paper_trades WHERE status='CLOSED' AND closed_utc IS NOT NULL"
     ).fetchall()
 
 
+def _blank_tier_state():
+    return {'today_r': 0.0, 'month_net_usdt': 0.0,
+            'month_gross_loss_usdt': 0.0, 'month_r': 0.0,
+            'open_count': 0, 'open_by_direction': {}, 'open_keys': set()}
+
+
 def risk_state(conn, now):
-    """今日／當月紙上風控狀態（淨額與毛額雙口徑）。"""
+    """今日／當月紙上風控狀態（淨額與毛額雙口徑，兩層分開＋合計）。
+
+    頂層欄位（today_r、month_net_usdt、month_gross_loss_usdt、
+    month_r、open_count、open_by_direction、open_keys）為兩層
+    合計，與候選層上線前的語意一致（月上限與同方向上限以合計
+    判定）；'tiers' 另給每層各自的 today_r／月累計／持倉，供
+    分層單日停手與週檢討分開呈現。tier 為 NULL 的舊列視為
+    'strong'。紙上強平冷靜期以任一層的強平起算、兩層都停
+    （保守：強平代表行情極端，候選層也不進場）。
+    """
     today = _tw_date(now)
     month = _tw_month(now)
-    today_r = 0.0
-    month_net = 0.0
-    month_gross_loss = 0.0
-    month_r = 0.0
+    tiers = {TIER_STRONG: _blank_tier_state(),
+             TIER_CANDIDATE: _blank_tier_state()}
     last_liq_utc = None
-    for _direction, net_r, pnl, closed_utc, outcome in _settled_rows(conn):
+    for _direction, net_r, pnl, closed_utc, outcome, tier in _settled_rows(conn):
         try:
             closed = datetime.fromisoformat(closed_utc)
         except (TypeError, ValueError):
@@ -305,42 +367,53 @@ def risk_state(conn, now):
         tw = closed.astimezone(TZ_TW)
         net_r = net_r or 0.0
         pnl = pnl or 0.0
+        bucket = tiers.get(tier or TIER_STRONG, tiers[TIER_STRONG])
         if tw.strftime('%Y-%m-%d') == today:
-            today_r += net_r
+            bucket['today_r'] += net_r
         if tw.strftime('%Y-%m') == month:
-            month_net += pnl
-            month_r += net_r
+            bucket['month_net_usdt'] += pnl
+            bucket['month_r'] += net_r
             if pnl < 0:
-                month_gross_loss += -pnl
+                bucket['month_gross_loss_usdt'] += -pnl
         if outcome == 'LIQ':
             if last_liq_utc is None or closed > last_liq_utc:
                 last_liq_utc = closed
     open_rows = conn.execute(
-        "SELECT venue, symbol, direction FROM paper_trades WHERE status='OPEN'"
+        "SELECT venue, symbol, direction, tier FROM paper_trades "
+        "WHERE status='OPEN'"
     ).fetchall()
     open_by_dir = {}
     open_keys = set()
-    for venue, symbol, direction in open_rows:
+    for venue, symbol, direction, tier in open_rows:
         open_by_dir[direction] = open_by_dir.get(direction, 0) + 1
         open_keys.add((venue, symbol, direction))
+        bucket = tiers.get(tier or TIER_STRONG, tiers[TIER_STRONG])
+        bucket['open_count'] += 1
+        bucket['open_by_direction'][direction] = \
+            bucket['open_by_direction'].get(direction, 0) + 1
+        bucket['open_keys'].add((venue, symbol, direction))
     cooloff_until = None
     if last_liq_utc is not None:
         cooloff_until = last_liq_utc + timedelta(days=PAPER_LIQ_COOLOFF_DAYS)
     return {
-        'today_r': today_r, 'month_net_usdt': month_net,
-        'month_gross_loss_usdt': month_gross_loss, 'month_r': month_r,
+        'today_r': sum(b['today_r'] for b in tiers.values()),
+        'month_net_usdt': sum(b['month_net_usdt'] for b in tiers.values()),
+        'month_gross_loss_usdt': sum(
+            b['month_gross_loss_usdt'] for b in tiers.values()),
+        'month_r': sum(b['month_r'] for b in tiers.values()),
         'open_count': len(open_rows), 'open_by_direction': open_by_dir,
         'open_keys': open_keys, 'liq_cooloff_until': cooloff_until,
+        'tiers': tiers,
     }
 
 
 def _record_attempt(conn, venue, symbol, direction, signal_t, action,
-                    reason, detail, now):
+                    reason, detail, now, tier=TIER_STRONG):
     conn.execute(
         'INSERT INTO paper_attempts (venue,symbol,direction,signal_t,'
-        'action,reason,detail,created_utc) VALUES (?,?,?,?,?,?,?,?)',
+        'action,reason,detail,created_utc,tier) VALUES (?,?,?,?,?,?,?,?,?)',
         (venue, symbol, direction, signal_t, action, reason, detail,
-         _now_iso(now)))
+         _now_iso(now), tier))
 
 
 def _set_risk_state(conn, key, value, now):
@@ -351,13 +424,18 @@ def _set_risk_state(conn, key, value, now):
         (key, value, _now_iso(now)))
 
 
-def _check_veto(conn, venue, symbol, direction, now):
-    """找未消費且未過期的否決（同標的同方向，或全域 '*'）。命中即消費。"""
+def _check_veto(conn, venue, symbol, direction, now, tier=TIER_STRONG):
+    """找未消費且未過期的否決（同標的同方向，或全域 '*'）。命中即消費。
+
+    tier 匹配：否決的 tier 為 '*'／'all' 時兩層都命中；為特定層時
+    只命中該層。舊否決（tier 預設 'strong'）只擋強訊號層，與
+    候選層上線前行為一致。
+    """
     cutoff = now - timedelta(minutes=PAPER_VETO_WINDOW_MIN)
     rows = conn.execute(
-        'SELECT id, venue, symbol, direction, created_utc FROM paper_veto '
-        'WHERE consumed_utc IS NULL ORDER BY id').fetchall()
-    for vid, v_venue, v_symbol, v_direction, created in rows:
+        'SELECT id, venue, symbol, direction, created_utc, tier '
+        'FROM paper_veto WHERE consumed_utc IS NULL ORDER BY id').fetchall()
+    for vid, v_venue, v_symbol, v_direction, created, v_tier in rows:
         try:
             created_dt = datetime.fromisoformat(created)
         except (TypeError, ValueError):
@@ -369,49 +447,98 @@ def _check_veto(conn, venue, symbol, direction, now):
         venue_ok = v_venue in (None, '', '*', venue)
         symbol_ok = v_symbol in ('*', symbol)
         dir_ok = v_direction in (None, '', '*', direction)
-        if venue_ok and symbol_ok and dir_ok:
+        tier_ok = v_tier in (None, '', '*', 'all', tier)
+        if venue_ok and symbol_ok and dir_ok and tier_ok:
             conn.execute('UPDATE paper_veto SET consumed_utc=? WHERE id=?',
                          (_now_iso(now), vid))
             return vid
     return None
 
 
-def register_veto(conn, venue, symbol, direction, now=None, note=''):
-    """登記一筆否決（paper_cli 與測試共用）。symbol='*' 表示全部。"""
+def register_veto(conn, venue, symbol, direction, now=None, note='',
+                  tier=TIER_STRONG):
+    """登記一筆否決（paper_cli 與測試共用）。symbol='*' 表示全部標的；
+    tier='*' 表示兩層都否決，預設只否決強訊號層（舊行為）。"""
     now = now or datetime.now(timezone.utc)
     cur = conn.execute(
         'INSERT INTO paper_veto (venue,symbol,direction,created_utc,'
-        'consumed_utc,note) VALUES (?,?,?,?,NULL,?)',
-        (venue, symbol, direction, _now_iso(now), note))
+        'consumed_utc,note,tier) VALUES (?,?,?,?,NULL,?,?)',
+        (venue, symbol, direction, _now_iso(now), note, tier))
     conn.commit()
     return cur.lastrowid
 
 
 # --- 開倉計畫 ---------------------------------------------------------------
-def plan_paper_trade(conn, venue, symbol, r, now=None):
-    """為一筆通過 v2 的強訊號算紙上計畫；回傳 plan dict。
+def _signal_bull_regime(r):
+    """訊號是否處於牛市（多頭）狀態：讀 v2 明細，候選層讀 candidate_info。"""
+    for key in ('v2', 'candidate_info'):
+        info = r.get(key) or {}
+        if info.get('bull_regime'):
+            return True
+    return False
+
+
+def effective_risk_pct(tier, bull_regime):
+    """該層實際每筆風險%：強訊號層 PAPER_RISK_PCT；候選層
+    PAPER_CANDIDATE_RISK_PCT，牛市狀態再乘
+    PAPER_CANDIDATE_BULL_RISK_MULT（預設減半）。"""
+    if tier == TIER_CANDIDATE:
+        pct = PAPER_CANDIDATE_RISK_PCT
+        if bull_regime:
+            pct *= PAPER_CANDIDATE_BULL_RISK_MULT
+        return pct
+    return PAPER_RISK_PCT
+
+
+def plan_paper_trade(conn, venue, symbol, r, now=None, tier=TIER_STRONG,
+                     reserved_opens=None):
+    """為一筆訊號算紙上計畫；回傳 plan dict。
+
+    tier='strong'（預設）為通過 v2 的強訊號；tier='candidate' 為
+    每日候選層的挑選標的。兩層共用倉位／強平／成本數學，差異在
+    每筆風險%（候選層較低、牛市減半）與風控判定（見下）。
+
+    風控（寫死）：
+    - 紙上強平冷靜期：任一層強平後 7 天兩層都停。
+    - 月上限 500 USDT 雙口徑：兩層合計計算（候選層損益計入
+      同一上限），任一口徑觸發兩層都停並記錄觸發口徑。
+    - 單日停手：該層今日已實現 R <= PAPER_DAILY_STOP_R（-2R）
+      只停該層；兩層合計 <= PAPER_COMBINED_DAILY_STOP_R（-3R）
+      兩層都停。
+    - 同方向持倉上限：兩層合計最多 PAPER_MAX_SAME_DIR 筆。
+    - 禁止加倉：同標的同方向任一層已有持倉即跳過。
+    - 手動否決：依 tier 匹配（見 _check_veto）。
+
+    reserved_opens：同批規劃中已確定要開、但尚未寫入 DB 的
+    (venue, symbol, direction) 清單（每日候選一次規劃多筆時用），
+    計入同方向上限與禁止加倉判定，避免同批互相擠爆上限。
 
     plan['executable'] 為 True 時可開倉；False 時 plan['reason'] 為
-    阻擋原因碼。無論可否執行都寫入 paper_attempts 供週檢討計數
-    （OPENED 在實際開倉時另記）。本函式不開倉、不送 Telegram。
+    阻擋原因碼。阻擋／否決寫入 paper_attempts（OPENED 在實際
+    開倉時另記）。本函式不開倉、不送 Telegram。
     """
     now = now or datetime.now(timezone.utc)
     direction = r.get('direction')
     signal_t = r.get('t')
     state = risk_state(conn, now)
+    tier_state = state['tiers'].get(tier, state['tiers'][TIER_STRONG])
+    bull = _signal_bull_regime(r)
     plan = {'executable': False, 'reason': None, 'state': state,
-            'position': None, 'costs': None, 'veto_id': None}
+            'position': None, 'costs': None, 'veto_id': None,
+            'tier': tier, 'bull_regime': bull,
+            'risk_pct_effective': effective_risk_pct(tier, bull)}
 
     def blocked(reason, detail=''):
         plan['reason'] = reason
         _record_attempt(conn, venue, symbol, direction, signal_t,
                         'BLOCKED' if reason != REASON_VETO else 'VETOED',
-                        reason, detail, now)
+                        reason, detail, now, tier=tier)
         conn.commit()
         return plan
 
-    # 風控檢查順序：冷靜期 → 月上限（雙口徑）→ 單日停手 → 持倉上限
-    # → 同標的禁止加倉 → 手動否決 → 倉位幾何。
+    # 風控檢查順序：冷靜期 → 月上限（合計雙口徑）→ 合計單日停手
+    # → 該層單日停手 → 持倉上限（合計）→ 同標的禁止加倉
+    # → 手動否決 → 倉位幾何。
     if state['liq_cooloff_until'] is not None and now < state['liq_cooloff_until']:
         return blocked(REASON_LIQ_COOLOFF,
                        f"until {state['liq_cooloff_until'].isoformat()}")
@@ -425,19 +552,30 @@ def plan_paper_trade(conn, venue, symbol, r, now=None):
                         REASON_MONTHLY_CAP_GROSS, now)
         return blocked(REASON_MONTHLY_CAP_GROSS,
                        f"gross {state['month_gross_loss_usdt']:.2f}")
-    if state['today_r'] <= PAPER_DAILY_STOP_R:
-        return blocked(REASON_DAILY_STOP, f"today_r {state['today_r']:.3f}")
-    if state['open_by_direction'].get(direction, 0) >= PAPER_MAX_SAME_DIR:
+    if state['today_r'] <= PAPER_COMBINED_DAILY_STOP_R:
+        return blocked(REASON_DAILY_STOP_COMBINED,
+                       f"combined today_r {state['today_r']:.3f}")
+    if tier_state['today_r'] <= PAPER_DAILY_STOP_R:
+        return blocked(REASON_DAILY_STOP,
+                       f"{tier} today_r {tier_state['today_r']:.3f}")
+    reserved = list(reserved_opens or [])
+    reserved_dir = sum(1 for _v, _s, d in reserved if d == direction)
+    if (state['open_by_direction'].get(direction, 0) + reserved_dir
+            >= PAPER_MAX_SAME_DIR):
         return blocked(REASON_MAX_SAME_DIR,
-                       f"open {state['open_by_direction'].get(direction, 0)}")
-    if (venue, symbol, direction) in state['open_keys']:
+                       f"open {state['open_by_direction'].get(direction, 0)}"
+                       f"+reserved {reserved_dir}")
+    if (venue, symbol, direction) in state['open_keys'] or \
+            (venue, symbol, direction) in reserved:
         return blocked(REASON_ALREADY_OPEN)
-    veto_id = _check_veto(conn, venue, symbol, direction, now)
+    veto_id = _check_veto(conn, venue, symbol, direction, now, tier=tier)
     if veto_id is not None:
         plan['veto_id'] = veto_id
         return blocked(REASON_VETO, f'veto_id {veto_id}')
 
-    position, reason = plan_position(r.get('price'), r.get('stop'), direction)
+    position, reason = plan_position(
+        r.get('price'), r.get('stop'), direction,
+        risk_pct=plan['risk_pct_effective'])
     if position is None:
         return blocked(reason)
     costs = estimate_costs_r(position['stop_dist_pct'],
@@ -449,9 +587,16 @@ def plan_paper_trade(conn, venue, symbol, r, now=None):
     return plan
 
 
-def open_paper_trade(conn, venue, symbol, r, plan, now=None):
-    """實際寫入紙上持倉（Telegram 成功送出後由 worker 呼叫）。"""
+def open_paper_trade(conn, venue, symbol, r, plan, now=None,
+                     tier=TIER_STRONG):
+    """實際寫入紙上持倉（Telegram 成功送出後由 worker 呼叫）。
+
+    tier 預設取 plan['tier']（plan_paper_trade 已標記），未標記時
+    用參數值。expected_r／regime_label 優先讀 v2 明細，候選層
+    讀 candidate_info。
+    """
     now = now or datetime.now(timezone.utc)
+    tier = plan.get('tier', tier)
     pos = plan['position']
     costs = plan['costs'] or {}
     entry = pos['entry']
@@ -461,23 +606,25 @@ def open_paper_trade(conn, venue, symbol, r, plan, now=None):
     risk = abs(entry - stop)
     stop_atr_mult = risk / atr if atr else None
     target_r = abs(target - entry) / risk if target is not None and risk else None
-    v2 = r.get('v2') or {}
+    info = r.get('v2') or r.get('candidate_info') or {}
     cur = conn.execute(
         'INSERT INTO paper_trades (venue,symbol,direction,signal_t,candle,'
         'entry,stop,target,liq_price,atr,stop_atr_mult,target_r,room_r,'
         'regime_label,expected_r,funding_rate,notional_usdt,margin_usdt,'
-        'leverage,risk_usdt,risk_pct,est_cost_r,status,opened_utc,note) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'leverage,risk_usdt,risk_pct,est_cost_r,status,opened_utc,note,'
+        'tier) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (venue, symbol, r.get('direction'), r.get('t'), r.get('candle'),
          entry, stop, target, pos['liq_price'], atr, stop_atr_mult,
-         target_r, _finite(r.get('room_r')), v2.get('regime_label'),
-         _finite(v2.get('expected_r')), _finite(r.get('funding')),
+         target_r, _finite(r.get('room_r')), info.get('regime_label'),
+         _finite(info.get('expected_r')), _finite(r.get('funding')),
          pos['notional_usdt'], pos['margin_usdt'], pos['leverage'],
          pos['risk_usdt'], pos['stop_dist_pct'], costs.get('total_r'),
          'OPEN', _now_iso(now),
-         'shrunk' if pos.get('shrunk') else ''))
+         'shrunk' if pos.get('shrunk') else '', tier))
     _record_attempt(conn, venue, symbol, r.get('direction'), r.get('t'),
-                    'OPENED', None, f"trade_id {cur.lastrowid}", now)
+                    'OPENED', None, f"trade_id {cur.lastrowid}", now,
+                    tier=tier)
     conn.commit()
     return cur.lastrowid
 
@@ -577,7 +724,7 @@ def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
     now = now or datetime.now(timezone.utc)
     rows = conn.execute(
         'SELECT id, direction, signal_t, entry, stop, target, liq_price,'
-        'funding_rate, notional_usdt, risk_pct FROM paper_trades '
+        'funding_rate, notional_usdt, risk_pct, tier FROM paper_trades '
         "WHERE venue=? AND symbol=? AND status='OPEN'",
         (venue, symbol)).fetchall()
     settled = 0
@@ -585,7 +732,8 @@ def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
         trade = {'id': row[0], 'direction': row[1], 'signal_t': row[2],
                  'entry': row[3], 'stop': row[4], 'target': row[5],
                  'liq_price': row[6], 'funding_rate': row[7],
-                 'notional_usdt': row[8], 'risk_pct': row[9]}
+                 'notional_usdt': row[8], 'risk_pct': row[9],
+                 'tier': row[10] or TIER_STRONG}
         result = settle_position(trade, bars)
         if result is None:
             continue
@@ -650,9 +798,21 @@ def _fmt_usdt(v):
     return f'{v:,.0f}'
 
 
+def _fmt_pct(v):
+    """百分比顯示：最多 3 位小數去尾零（0.5／0.25／0.125）。"""
+    return f'{v:.3f}'.rstrip('0').rstrip('.')
+
+
 def paper_plan_block(plan):
-    """強訊號訊息的紙上計畫區塊（明確標示模擬，避免與真單混淆）。"""
+    """紙上計畫區塊（明確標示模擬與層級，避免與真單／另一層混淆）。
+
+    強訊號層文案與候選層上線前逐字一致；候選層標示「候選層」，
+    牛市狀態時註明紙上風險已減半。風控行顯示兩層合計（月上限
+    與持倉上限以合計判定）。
+    """
     state = plan['state']
+    tier = plan.get('tier', TIER_STRONG)
+    tier_label = '候選層，' if tier == TIER_CANDIDATE else ''
     risk_line = (
         f"風控：今日 {state['today_r']:+.2f}R｜本月淨 "
         f"{state['month_net_usdt']:+,.0f} USDT／毛虧 "
@@ -660,21 +820,24 @@ def paper_plan_block(plan):
         f"{state['open_count']} 筆")
     if not plan['executable']:
         reason_zh = REASON_ZH.get(plan['reason'], plan['reason'])
-        return (f"🧪 紙上執行（模擬，非真實下單）：本筆未開倉（{reason_zh}）\n"
+        return (f"🧪 紙上執行（{tier_label}模擬，非真實下單）："
+                f"本筆未開倉（{reason_zh}）\n"
                 f"{risk_line}")
     pos = plan['position']
     costs = plan['costs'] or {}
     funding_note = '' if costs.get('funding_known') else '（資金費率缺資料，未估）'
     lines = [
-        '🧪 紙上執行（模擬，非真實下單）',
+        f'🧪 紙上執行（{tier_label}模擬，非真實下單）',
         f"倉位 {_fmt_usdt(pos['notional_usdt'])} USDT｜風險 "
-        f"{pos['risk_usdt']:.1f} USDT（{pos['risk_pct_of_account']:.2f}%）"
+        f"{pos['risk_usdt']:.1f} USDT（{_fmt_pct(pos['risk_pct_of_account'])}%）"
         f"｜強平距離 {pos['liq_mult']:.1f}×止損",
         f"預估成本 {costs.get('total_r', 0):.2f}R（手續費 "
         f"{costs.get('fees_r', 0):.2f}R＋滑價 {costs.get('slippage_r', 0):.2f}R"
         f"＋資金費 {costs.get('funding_r', 0):.2f}R）{funding_note}",
         risk_line,
     ]
+    if tier == TIER_CANDIDATE and plan.get('bull_regime'):
+        lines.append('（牛市狀態：候選層紙上風險已減半）')
     if pos.get('shrunk'):
         lines.append('（保證金上限觸發，已自動縮倉）')
     return '\n'.join(lines)
@@ -686,73 +849,54 @@ def paper_close_message(conn, symbol, trade, result, now=None):
     outcome_zh = {'TP': '達標', 'SL': '止損', '24H': '24H到期',
                   'LIQ': '紙上強平', 'MANUAL': '手動結算'}.get(
                       result['outcome'], result['outcome'])
+    tier = trade.get('tier') or TIER_STRONG
+    tier_label = '候選層，' if tier == TIER_CANDIDATE else ''
+    tier_state = state['tiers'][tier]
+    tier_line = ''
+    if tier == TIER_CANDIDATE:
+        tier_line = (
+            f"\n候選層累計：今日 {tier_state['today_r']:+.2f}R｜本月淨 "
+            f"{tier_state['month_net_usdt']:+,.0f} USDT｜持倉 "
+            f"{tier_state['open_count']} 筆")
     return (
-        f"🧪 紙上結算（模擬）｜{symbol} {trade['direction']}｜{outcome_zh}\n"
+        f"🧪 紙上結算（{tier_label}模擬）｜{symbol} {trade['direction']}｜{outcome_zh}\n"
         f"淨 {result['net_r']:+.2f}R（毛 {result['gross_r']:+.2f}R）｜"
         f"損益 {result['pnl_usdt']:+,.1f} USDT\n"
         f"累計：今日 {state['today_r']:+.2f}R｜本月淨 "
         f"{state['month_net_usdt']:+,.0f} USDT／毛虧 "
         f"{state['month_gross_loss_usdt']:,.0f} USDT｜持倉 "
-        f"{state['open_count']} 筆\n"
+        f"{state['open_count']} 筆{tier_line}\n"
         '模擬結算，非實際成交。')
 
 
-def paper_status_line(conn, now=None):
-    """每小時狀態的紙上單行摘要（失敗回傳空字串，絕不拖垮狀態訊息）。"""
+def paper_status_line(conn, now=None, include_candidate=False):
+    """每小時狀態的紙上摘要（失敗回傳空字串，絕不拖垮狀態訊息）。
+
+    第一行兩層合計（與候選層上線前一致）；include_candidate 為
+    True（每日候選層啟用）時再加一行候選層持倉／今日 R／本月淨。
+    """
     try:
         now = now or datetime.now(timezone.utc)
         state = risk_state(conn, now)
-        return (f"紙上（模擬）：持倉 {state['open_count']}｜今日 "
+        line = (f"紙上（模擬）：持倉 {state['open_count']}｜今日 "
                 f"{state['today_r']:+.2f}R｜本月淨 "
                 f"{state['month_net_usdt']:+,.0f} USDT／毛虧 "
                 f"{state['month_gross_loss_usdt']:,.0f} USDT")
+        if include_candidate:
+            cand = state['tiers'][TIER_CANDIDATE]
+            line += (f"\n紙上候選層：持倉 {cand['open_count']}｜今日 "
+                     f"{cand['today_r']:+.2f}R｜本月淨 "
+                     f"{cand['month_net_usdt']:+,.0f} USDT")
+        return line
     except Exception:
         return ''
 
 
 # --- 週檢討 -------------------------------------------------------------------
-def build_weekly_review(conn, now=None, days=7):
-    """紙上週檢討：勝率、平均盈虧 R、最大單筆虧損、否決／阻擋計數、
-    實際 R 與影子預期 R 落差、本月淨／毛雙口徑。"""
-    now = now or datetime.now(timezone.utc)
-    since = now - timedelta(days=days)
-    rows = conn.execute(
-        'SELECT net_r, gross_r, pnl_usdt, expected_r, outcome, closed_utc '
-        "FROM paper_trades WHERE status='CLOSED'").fetchall()
-    week = []
-    for net_r, gross_r, pnl, expected_r, outcome, closed_utc in rows:
-        try:
-            closed = datetime.fromisoformat(closed_utc)
-        except (TypeError, ValueError):
-            continue
-        if closed.tzinfo is None:
-            closed = closed.replace(tzinfo=timezone.utc)
-        if closed >= since:
-            week.append((net_r or 0.0, gross_r or 0.0, pnl or 0.0,
-                         expected_r, outcome))
-    attempts = conn.execute(
-        'SELECT action, reason, created_utc FROM paper_attempts').fetchall()
-    veto_count = 0
-    block_counts = {}
-    opened = 0
-    for action, reason, created in attempts:
-        try:
-            created_dt = datetime.fromisoformat(created)
-        except (TypeError, ValueError):
-            continue
-        if created_dt.tzinfo is None:
-            created_dt = created_dt.replace(tzinfo=timezone.utc)
-        if created_dt < since:
-            continue
-        if action == 'OPENED':
-            opened += 1
-        elif action == 'VETOED':
-            veto_count += 1
-        elif action == 'BLOCKED':
-            block_counts[reason] = block_counts.get(reason, 0) + 1
-    state = risk_state(conn, now)
-    tw_now = now.astimezone(TZ_TW)
-    lines = [f'🧪 紙上執行週檢討（模擬）｜{tw_now:%Y/%m/%d}（近 {days} 天）']
+def _review_section(label, week, opened, veto_count, block_counts):
+    """單一範圍（合計或單層）的週檢討段落行。week 為
+    (net_r, gross_r, pnl, expected_r, outcome) 清單。"""
+    lines = [label]
     if week:
         wins = [w for w in week if w[0] > 0]
         losses = [w for w in week if w[0] <= 0]
@@ -788,9 +932,79 @@ def build_weekly_review(conn, now=None, days=7):
         lines.append('風控阻擋：' + '｜'.join(
             f'{REASON_ZH.get(k, k)} {v}' for k, v in
             sorted(block_counts.items(), key=lambda x: -x[1])))
+    return lines
+
+
+def build_weekly_review(conn, now=None, days=7):
+    """紙上週檢討：兩層合計＋強訊號層／候選層分開呈現。
+
+    每段含勝率、平均盈虧 R、最大單筆虧損、PF、實際 R 與影子
+    預期 R 落差、開倉／否決／阻擋計數；月累計給合計（月上限
+    判定口徑）與分層數字。tier 為 NULL 的舊列視為強訊號層。
+    """
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    rows = conn.execute(
+        'SELECT net_r, gross_r, pnl_usdt, expected_r, outcome, closed_utc,'
+        ' tier FROM paper_trades WHERE status=\'CLOSED\'').fetchall()
+    weeks = {TIER_STRONG: [], TIER_CANDIDATE: []}
+    for net_r, gross_r, pnl, expected_r, outcome, closed_utc, tier in rows:
+        try:
+            closed = datetime.fromisoformat(closed_utc)
+        except (TypeError, ValueError):
+            continue
+        if closed.tzinfo is None:
+            closed = closed.replace(tzinfo=timezone.utc)
+        if closed >= since:
+            bucket = weeks.get(tier or TIER_STRONG, weeks[TIER_STRONG])
+            bucket.append((net_r or 0.0, gross_r or 0.0, pnl or 0.0,
+                           expected_r, outcome))
+    attempts = conn.execute(
+        'SELECT action, reason, created_utc, tier FROM paper_attempts'
+    ).fetchall()
+
+    def _attempt_counts(tier_filter):
+        veto_count = 0
+        block_counts = {}
+        opened = 0
+        for action, reason, created, tier in attempts:
+            if tier_filter is not None and \
+                    (tier or TIER_STRONG) != tier_filter:
+                continue
+            try:
+                created_dt = datetime.fromisoformat(created)
+            except (TypeError, ValueError):
+                continue
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            if created_dt < since:
+                continue
+            if action == 'OPENED':
+                opened += 1
+            elif action == 'VETOED':
+                veto_count += 1
+            elif action == 'BLOCKED':
+                block_counts[reason] = block_counts.get(reason, 0) + 1
+        return opened, veto_count, block_counts
+
+    state = risk_state(conn, now)
+    tw_now = now.astimezone(TZ_TW)
+    lines = [f'🧪 紙上執行週檢討（模擬）｜{tw_now:%Y/%m/%d}（近 {days} 天）']
+    combined_week = weeks[TIER_STRONG] + weeks[TIER_CANDIDATE]
+    lines.extend(_review_section(
+        '【兩層合計】', combined_week, *_attempt_counts(None)))
+    for tier in (TIER_STRONG, TIER_CANDIDATE):
+        lines.extend(_review_section(
+            f'【{TIER_ZH[tier]}】', weeks[tier], *_attempt_counts(tier)))
+        tier_state = state['tiers'][tier]
+        lines.append(
+            f"{TIER_ZH[tier]}本月：淨 {tier_state['month_net_usdt']:+,.0f} "
+            f"USDT／毛虧 {tier_state['month_gross_loss_usdt']:,.0f} USDT"
+            f"｜持倉 {tier_state['open_count']} 筆")
     lines.append(
         f"本月累計：淨 {state['month_net_usdt']:+,.0f} USDT／毛虧 "
         f"{state['month_gross_loss_usdt']:,.0f} USDT｜持倉 "
         f"{state['open_count']} 筆")
     lines.append('紙上模擬，非實盤績效；月上限口徑定案前雙口徑並行追蹤。')
+    lines.append('候選層歷史期望值低於強訊號層，兩層分開判定、勿混合解讀。')
     return '\n'.join(lines)

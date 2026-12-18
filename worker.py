@@ -17,7 +17,8 @@ from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
 # 未過關降級為觀察（記錄＋digest，不發即時強訊號）。設定與門檻
 # 定義集中在 v2_gate.py；既有評分門檻不放寬，強訊號只會變少。
 from v2_gate import (V2_STRONG_COOLDOWN_MIN, apply_v2_gate,
-                     auto_demote_state, demotion_reason_counts)
+                     auto_demote_state, demotion_reason_counts,
+                     evaluate_v2_gate)
 # 一次性合併（2026-12-16）：把備份的 6 筆 signal_features 併入
 # Volume DB，旗標檔存在即跳過；見 merge_backup_once.py。
 from merge_backup_once import merge_backup_once
@@ -29,9 +30,19 @@ from telegram_send import TelegramDeliveryError, send_telegram_message
 # PAPER_EXEC_ENABLED=0 時本層完全不介入，訊號流程與原版一致；
 # 紙上出錯只寫 warning，絕不拖垮掃描與通知。見 paper_exec.py。
 from paper_exec import (PAPER_EXEC_ENABLED, PAPER_REVIEW_WEEKDAY,
-                        build_weekly_review, init_paper, open_paper_symbols,
-                        open_paper_trade, paper_plan_block, paper_status_line,
+                        TIER_CANDIDATE, build_weekly_review, init_paper,
+                        open_paper_symbols, open_paper_trade,
+                        paper_plan_block, paper_status_line,
                         plan_paper_trade, settle_paper)
+# 每日候選層（2026-12-18 使用者授權）：每天固定時間從最近一輪
+# 掃描的候選池挑排名前 N 名可操作標的，紙上以候選層分開追蹤。
+# DAILY_CANDIDATE_ENABLED=0 時完全不介入；候選層出錯只寫
+# warning，絕不拖垮掃描與強訊號通知。見 daily_candidates.py。
+from daily_candidates import (DAILY_CANDIDATE_ENABLED,
+                              DAILY_CANDIDATE_HOUR_TPE,
+                              DAILY_CANDIDATE_TOP_N, build_daily_message,
+                              init_daily_candidates, record_daily_picks,
+                              select_daily_candidates)
 
 import requests
 import numpy as np
@@ -744,7 +755,13 @@ def settle53(venue,symbol,d):
                     except Exception:
                         LOG.warning('signal_features outcome update failed %s', symbol)
 
+# 最近一輪掃描的候選池（每日候選層用）：scan_once 每輪覆寫，
+# maybe_send_daily_candidates 在每日發送時間取用。rows 含 r dict
+# 本體（不可 JSON 化者不進 stats，只留在此全域）。
+_LAST_CANDIDATE_POOL = {'venue': None, 'rows': [], 'scan_completed': 0}
+
 def scan_once():
+    global _LAST_CANDIDATE_POOL
     init53(); init_tracking(); notes=[];venue=None
     for name,probe in [('OKX',okx_universe),('BingX',bingx_universe)]:
         try:
@@ -752,7 +769,8 @@ def scan_once():
         except Exception:notes.append(name+' unavailable')
     stats=dict(venue=venue or 'NONE',attempted=0,successful=0,crypto_listed=0,equity_matched=0,equity_missing=EQUITY_SYMBOLS[:],equity_verified=0,equity_unverified=[],candidates=0,watch=0,sent=0,errors=0,notes=notes)
     stats.update(watch_rows=[], rejection_counts={}, diagnosed=0, v2_demoted=0,
-                 v2_demotion_reasons={})
+                 v2_demotion_reasons={}, candidate_pool_size=0)
+    candidate_pool=[]
     # v2 自動降級狀態：每小時由 main() 檢查後寫入 state，這裡讀一次。
     v2_auto_demoted = get_state('v2_auto_demote') == '1'
     if not venue:return stats
@@ -828,6 +846,29 @@ def scan_once():
             # 讓 log 能直接看出降級卡在哪道門檻（先前只有總數）。
             for _code,_n in demotion_reason_counts(rows).items():
                 stats['v2_demotion_reasons'][_code]=stats['v2_demotion_reasons'].get(_code,0)+_n
+            # 每日候選層候選池（2026-12-18）：strict 列一標的一列；
+            # 已通過 v2 的強訊號屬強訊號層，不進候選池（已即時
+            # 通知）。強訊號列的 v2 明細已由 apply_v2_gate 附上；
+            # 其餘列以 evaluate_v2_gate 補算明細（只取 info，
+            # 不改 grade、不影響既有流程）。候選池出錯只寫
+            # warning，不拖垮掃描。
+            if DAILY_CANDIDATE_ENABLED:
+                try:
+                    _strict_row=next((item for item in rows if item['mode']=='strict'),None)
+                    if _strict_row is not None and not _strict_row.get('v2_passed'):
+                        _info=_strict_row.get('v2')
+                        if _info is None:
+                            _info=evaluate_v2_gate(
+                                _strict_row, stats.get('regime'), btc,
+                                candle_age_s, spread_bps=None,
+                                auto_demoted=v2_auto_demoted)[2]
+                        _strict_row['candidate_info']=_info
+                        candidate_pool.append({
+                            'venue':venue,'symbol':symbol,'r':_strict_row,
+                            'info':_info,'regime':stats.get('regime'),
+                            'btc_direction':btc,
+                            'auto_demoted':v2_auto_demoted})
+                except Exception:LOG.warning('candidate pool build failed %s',symbol)
             # Count each reason at most once per analyzed symbol. These are overlapping counts.
             reasons=set(diagnostics.get('reasons',{'技術資料不足'}))
             strict=next((item for item in rows if item['mode']=='strict'),None)
@@ -906,8 +947,79 @@ def scan_once():
         except Exception:LOG.warning('tracking queue failed %s',symbol)
     stats['rejection_counts']=dict(diagnostics_counts)
     stats['scan_completed']=time.time()
+    stats['candidate_pool_size']=len(candidate_pool)
+    _LAST_CANDIDATE_POOL={'venue':venue,'rows':candidate_pool,
+                          'scan_completed':stats['scan_completed']}
     LOG.info('Scan complete: %s',json.dumps({k:v for k,v in stats.items() if k!='watch_rows'},ensure_ascii=False))
     return stats
+
+def maybe_send_daily_candidates():
+    """每日候選層發送：台北 DAILY_CANDIDATE_HOUR_TPE 之後、當日
+    未發過時，以最近一輪掃描的候選池挑前 N 名。
+
+    紙上計畫在 Telegram 發送前逐筆算好（同批以 reserved_opens
+    互相計入同方向上限與禁止加倉）；紙上開倉與挑選記帳在
+    Telegram 成功後才寫入。發送失敗不寫去重狀態，下一輪掃描
+    重試（被擋挑選的 attempt 紀錄可能重複，屬可接受的稽核
+    噪音；已開倉不會重複，因去重狀態在成功後寫入且開倉前
+    已查持倉）。PAPER_EXEC_ENABLED=0 時只發名單、不開紙上倉。
+    """
+    if not DAILY_CANDIDATE_ENABLED:return
+    if not _LAST_CANDIDATE_POOL.get('scan_completed'):return
+    local=datetime.now(TZ); today=local.strftime('%Y-%m-%d')
+    if local.hour<DAILY_CANDIDATE_HOUR_TPE:return
+    if get_state('last_daily_candidates_day')==today:return
+    pool=_LAST_CANDIDATE_POOL.get('rows') or []
+    selection=select_daily_candidates(pool)
+    now=datetime.now(timezone.utc)
+    pick_records=[]; reserved=[]
+    for pick in selection['picks']:
+        record={'entry':pick,'plan':None,'paper_status':'paper_disabled',
+                'block_reason':None,'paper_trade_id':None}
+        if PAPER_EXEC_ENABLED:
+            try:
+                with sqlite3.connect(DB,timeout=30) as _pc:
+                    plan=plan_paper_trade(
+                        _pc,pick['venue'],pick['symbol'],pick['r'],now=now,
+                        tier=TIER_CANDIDATE,reserved_opens=reserved)
+                record['plan']=plan
+                if plan.get('executable'):
+                    record['paper_status']='planned'
+                    reserved.append((pick['venue'],pick['symbol'],
+                                     pick['r'].get('direction')))
+                else:
+                    record['paper_status']='blocked'
+                    record['block_reason']=plan.get('reason')
+            except Exception:
+                LOG.warning('candidate paper plan failed %s',pick['symbol'])
+                record['paper_status']='blocked'
+                record['block_reason']='plan_error'
+        pick_records.append(record)
+    telegram(build_daily_message(today,pick_records,selection),
+             kind='candidate')
+    for record in pick_records:
+        plan=record.get('plan')
+        if plan is not None and plan.get('executable'):
+            try:
+                with sqlite3.connect(DB,timeout=30) as _pc:
+                    record['paper_trade_id']=open_paper_trade(
+                        _pc,record['entry']['venue'],
+                        record['entry']['symbol'],record['entry']['r'],
+                        plan,now=now,tier=TIER_CANDIDATE)
+                record['paper_status']='opened'
+            except Exception:
+                LOG.warning('candidate paper open failed %s',
+                            record['entry']['symbol'])
+                record['paper_status']='open_failed'
+                record['block_reason']='open_error'
+    try:
+        with sqlite3.connect(DB,timeout=30) as _dc:
+            record_daily_picks(_dc,today,pick_records,now=now)
+    except Exception:LOG.warning('daily candidates record failed')
+    set_state('last_daily_candidates_day',today)
+    LOG.info('Daily candidates sent: pool=%s passed=%s picks=%s rejections=%s',
+             selection['pool_size'],selection['passed_count'],
+             len(pick_records),selection['rejection_counts'])
 
 def status_message(stats,last_error=None):
     now=datetime.now(TZ).strftime('%Y/%m/%d %H:%M 台灣時間')
@@ -920,10 +1032,12 @@ def status_message(stats,last_error=None):
             f'單幣錯誤：{stats["errors"]}｜異常：{last_error or "; ".join(stats["notes"]) or "無"}\n'
             f'追蹤中：{tracking_count()}｜市場：{stats.get("regime","未知")}')
     if PAPER_EXEC_ENABLED:
-        # 紙上單行摘要；讀取失敗回傳空字串，狀態訊息照常送出。
+        # 紙上摘要（合計行＋候選層啟用時加候選層行）；讀取失敗
+        # 回傳空字串，狀態訊息照常送出。
         try:
             with sqlite3.connect(DB,timeout=30) as _pc:
-                _paper_line=paper_status_line(_pc)
+                _paper_line=paper_status_line(
+                    _pc, include_candidate=DAILY_CANDIDATE_ENABLED)
         except Exception:_paper_line=''
         if _paper_line:message+='\n'+_paper_line
     return message+'\n僅供研究，不自動下單。'
@@ -1048,6 +1162,15 @@ def main():
                 init_paper(_pc)
             LOG.info('paper execution layer enabled (simulation only)')
         except Exception: LOG.warning('paper init failed; paper layer disabled this run')
+    if DAILY_CANDIDATE_ENABLED:
+        # 每日候選層建表（名單在紙上層停用時仍發送，故獨立於
+        # PAPER_EXEC_ENABLED 建表）；失敗不拖垮 worker。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _dc:
+                init_daily_candidates(_dc)
+            LOG.info('daily candidate layer enabled (top %s at %02d:00 TPE)',
+                     DAILY_CANDIDATE_TOP_N, DAILY_CANDIDATE_HOUR_TPE)
+        except Exception: LOG.warning('daily candidate init failed; candidate layer disabled this run')
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:
@@ -1099,6 +1222,14 @@ def main():
                     last_stats = json.loads(saved)
                 except ValueError:
                     pass
+        # 每日候選層：掃描完成後檢查是否到了每日發送時間；
+        # 發送失敗下一輪掃描重試，不拖垮主迴圈。
+        try:
+            maybe_send_daily_candidates()
+        except TelegramDeliveryError:
+            LOG.warning('Daily candidates delivery failed; will retry next scan')
+        except Exception:
+            LOG.exception('Daily candidates failed; will retry next scan')
         if int(now//60)!=getattr(main,'track_slot',None):
             main.track_slot=int(now//60)
             try: track_active()
