@@ -39,9 +39,11 @@ from paper_exec import (PAPER_EXEC_ENABLED, PAPER_REVIEW_WEEKDAY,
 # 掃描的候選池挑排名前 N 名可操作標的，紙上以候選層分開追蹤。
 # DAILY_CANDIDATE_ENABLED=0 時完全不介入；候選層出錯只寫
 # warning，絕不拖垮掃描與強訊號通知。見 daily_candidates.py。
-from daily_candidates import (DAILY_CANDIDATE_ENABLED,
+from daily_candidates import (CANDIDATE_GUARANTEE_ENABLED,
+                              DAILY_CANDIDATE_ENABLED,
                               DAILY_CANDIDATE_HOUR_TPE,
                               DAILY_CANDIDATE_TOP_N, build_daily_message,
+                              guarantee_auto_off_status,
                               init_daily_candidates, record_daily_picks,
                               select_daily_candidates)
 # 訊號圖表與結構敘述（2026-12-18 使用者授權）：強訊號與每日
@@ -1101,8 +1103,21 @@ def maybe_send_daily_candidates():
     if local.hour<DAILY_CANDIDATE_HOUR_TPE:return
     if get_state('last_daily_candidates_day')==today:return
     pool=_LAST_CANDIDATE_POOL.get('rows') or []
-    selection=select_daily_candidates(pool)
     now=datetime.now(timezone.utc)
+    # 混合保底自動停用判定（已結算保底平均 R 觸發煞車時停用）；
+    # 判定失敗視為未觸發，不擋名單發送。
+    guarantee_status=None
+    if CANDIDATE_GUARANTEE_ENABLED:
+        try:
+            with sqlite3.connect(DB,timeout=30) as _gc:
+                guarantee_status=guarantee_auto_off_status(_gc,now=now)
+        except Exception:
+            LOG.warning('candidate guarantee auto-off check failed')
+            guarantee_status=None
+    guarantee_allowed=not (guarantee_status and guarantee_status.get('disabled'))
+    selection=select_daily_candidates(pool,guarantee_allowed=guarantee_allowed)
+    if guarantee_status is not None:
+        selection['guarantee_auto_off']=guarantee_status
     pick_records=[]; reserved=[]
     for pick in selection['picks']:
         record={'entry':pick,'plan':None,'paper_status':'paper_disabled',
@@ -1112,7 +1127,8 @@ def maybe_send_daily_candidates():
                 with sqlite3.connect(DB,timeout=30) as _pc:
                     plan=plan_paper_trade(
                         _pc,pick['venue'],pick['symbol'],pick['r'],now=now,
-                        tier=TIER_CANDIDATE,reserved_opens=reserved)
+                        tier=TIER_CANDIDATE,reserved_opens=reserved,
+                        guarantee=bool(pick.get('guarantee')))
                 record['plan']=plan
                 if plan.get('executable'):
                     record['paper_status']='planned'
@@ -1131,8 +1147,12 @@ def maybe_send_daily_candidates():
         # 單筆 fallback 該筆純文字 caption）。全部送達後才往下
         # 開紙上倉與寫去重狀態；任一最終失敗拋出、下一輪重試
         # （表頭可能重複，屬可接受噪音；紙上倉不會重複開）。
+        _guarantee_note=('⚠️ 今日為保底標的（低信心，預期R 未達門檻），'
+                         '紙上風險已減半。\n'
+                         if selection.get('guarantee_pick') else '')
         telegram(f'📋 今日可操作候選（候選層）｜{today}（台北）\n'
                  f"共 {len(pick_records)} 檔，逐檔附圖如下。\n"
+                 +_guarantee_note+
                  '候選層歷史期望值低於強訊號層，紙上分開追蹤。\n'
                  '僅供研究，不自動下單', kind='candidate')
         for record in pick_records:
@@ -1175,9 +1195,11 @@ def maybe_send_daily_candidates():
             record_daily_picks(_dc,today,pick_records,now=now)
     except Exception:LOG.warning('daily candidates record failed')
     set_state('last_daily_candidates_day',today)
-    LOG.info('Daily candidates sent: pool=%s passed=%s picks=%s rejections=%s',
+    LOG.info('Daily candidates sent: pool=%s passed=%s picks=%s '
+             'guarantee=%s rejections=%s',
              selection['pool_size'],selection['passed_count'],
-             len(pick_records),selection['rejection_counts'])
+             len(pick_records),bool(selection.get('guarantee_pick')),
+             selection['rejection_counts'])
 
 def status_message(stats,last_error=None):
     now=datetime.now(TZ).strftime('%Y/%m/%d %H:%M 台灣時間')
@@ -1326,8 +1348,10 @@ def main():
         try:
             with sqlite3.connect(DB, timeout=30) as _dc:
                 init_daily_candidates(_dc)
-            LOG.info('daily candidate layer enabled (top %s at %02d:00 TPE)',
-                     DAILY_CANDIDATE_TOP_N, DAILY_CANDIDATE_HOUR_TPE)
+            LOG.info('daily candidate layer enabled (top %s at %02d:00 TPE, '
+                     'guarantee %s)',
+                     DAILY_CANDIDATE_TOP_N, DAILY_CANDIDATE_HOUR_TPE,
+                     'on' if CANDIDATE_GUARANTEE_ENABLED else 'off')
         except Exception: LOG.warning('daily candidate init failed; candidate layer disabled this run')
     if SIGNAL_CHART_ENABLED:
         LOG.info('signal chart layer enabled (%s, %s candles)',

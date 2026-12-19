@@ -104,6 +104,12 @@ TIER_CANDIDATE = 'candidate'
 TIER_ZH = {TIER_STRONG: '強訊號層', TIER_CANDIDATE: '候選層'}
 PAPER_CANDIDATE_RISK_PCT = _env_float('PAPER_CANDIDATE_RISK_PCT', 0.25)
 PAPER_CANDIDATE_BULL_RISK_MULT = _env_float('PAPER_CANDIDATE_BULL_RISK_MULT', 0.5)
+# 保底標的（2026-12-19 使用者批准的混合保底）：當日無候選通過
+# 預期 R 門檻時，取最佳排名 1 名並豁免預期 R 下限（其餘檢查
+# 不豁免），紙上風險再乘此倍數（預設減半：一般 0.125%、牛市
+# 0.0625%）。保底的開關與自動停用門檻在 daily_candidates.py；
+# 風險倍數屬倉位數學，放在本模組與其他風險設定並列。
+CANDIDATE_GUARANTEE_RISK_MULT = _env_float('CANDIDATE_GUARANTEE_RISK_MULT', 0.5)
 # 兩層合計單日停手線：任一層達 PAPER_DAILY_STOP_R（-2R）只停該層；
 # 合計達此值（預設 -3R）兩層都停。月上限 500 雙口徑則兩層合計計算
 # （候選層損益計入同一月上限），同方向持倉上限兩層合計計算。
@@ -151,6 +157,19 @@ def _ensure_tier_column(conn, table):
             f"ALTER TABLE {table} ADD COLUMN tier TEXT DEFAULT 'strong'")
 
 
+def _ensure_guarantee_column(conn):
+    """既有 DB 遷移：paper_trades 補 guarantee 欄（舊列預設 0）。
+
+    保底標的的紙上交易以 guarantee=1 標記，供自動停用判定與
+    週檢討分開統計；舊列（保底上線前）預設 0＝非保底，與上線
+    前行為一致。
+    """
+    cols = {row[1] for row in conn.execute('PRAGMA table_info(paper_trades)')}
+    if cols and 'guarantee' not in cols:
+        conn.execute(
+            'ALTER TABLE paper_trades ADD COLUMN guarantee INTEGER DEFAULT 0')
+
+
 def init_paper(conn):
     """建紙上層資料表（migration-safe，CREATE TABLE IF NOT EXISTS）。
 
@@ -171,7 +190,7 @@ def init_paper(conn):
         'exit_price REAL, exit_ms INTEGER, gross_r REAL, net_r REAL,'
         'pnl_usdt REAL, fees_usdt REAL, slippage_usdt REAL,'
         'funding_usdt REAL, opened_utc TEXT, closed_utc TEXT, note TEXT,'
-        "tier TEXT DEFAULT 'strong')")
+        "tier TEXT DEFAULT 'strong', guarantee INTEGER DEFAULT 0)")
     conn.execute(
         'CREATE TABLE IF NOT EXISTS paper_attempts ('
         'id INTEGER PRIMARY KEY AUTOINCREMENT,'
@@ -191,6 +210,7 @@ def init_paper(conn):
     for table in ('paper_trades', 'paper_attempts', 'paper_veto',
                   'paper_risk_state'):
         _ensure_tier_column(conn, table)
+    _ensure_guarantee_column(conn)
     conn.commit()
 
 
@@ -478,20 +498,24 @@ def _signal_bull_regime(r):
     return False
 
 
-def effective_risk_pct(tier, bull_regime):
+def effective_risk_pct(tier, bull_regime, guarantee=False):
     """該層實際每筆風險%：強訊號層 PAPER_RISK_PCT；候選層
     PAPER_CANDIDATE_RISK_PCT，牛市狀態再乘
-    PAPER_CANDIDATE_BULL_RISK_MULT（預設減半）。"""
+    PAPER_CANDIDATE_BULL_RISK_MULT（預設減半）；保底標的再乘
+    CANDIDATE_GUARANTEE_RISK_MULT（預設減半：一般 0.125%、
+    牛市 0.0625%）。guarantee 只對候選層有意義。"""
     if tier == TIER_CANDIDATE:
         pct = PAPER_CANDIDATE_RISK_PCT
         if bull_regime:
             pct *= PAPER_CANDIDATE_BULL_RISK_MULT
+        if guarantee:
+            pct *= CANDIDATE_GUARANTEE_RISK_MULT
         return pct
     return PAPER_RISK_PCT
 
 
 def plan_paper_trade(conn, venue, symbol, r, now=None, tier=TIER_STRONG,
-                     reserved_opens=None):
+                     reserved_opens=None, guarantee=False):
     """為一筆訊號算紙上計畫；回傳 plan dict。
 
     tier='strong'（預設）為通過 v2 的強訊號；tier='candidate' 為
@@ -523,10 +547,11 @@ def plan_paper_trade(conn, venue, symbol, r, now=None, tier=TIER_STRONG,
     state = risk_state(conn, now)
     tier_state = state['tiers'].get(tier, state['tiers'][TIER_STRONG])
     bull = _signal_bull_regime(r)
+    guarantee = bool(guarantee) and tier == TIER_CANDIDATE
     plan = {'executable': False, 'reason': None, 'state': state,
             'position': None, 'costs': None, 'veto_id': None,
-            'tier': tier, 'bull_regime': bull,
-            'risk_pct_effective': effective_risk_pct(tier, bull)}
+            'tier': tier, 'bull_regime': bull, 'guarantee': guarantee,
+            'risk_pct_effective': effective_risk_pct(tier, bull, guarantee)}
 
     def blocked(reason, detail=''):
         plan['reason'] = reason
@@ -612,8 +637,8 @@ def open_paper_trade(conn, venue, symbol, r, plan, now=None,
         'entry,stop,target,liq_price,atr,stop_atr_mult,target_r,room_r,'
         'regime_label,expected_r,funding_rate,notional_usdt,margin_usdt,'
         'leverage,risk_usdt,risk_pct,est_cost_r,status,opened_utc,note,'
-        'tier) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'tier,guarantee) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (venue, symbol, r.get('direction'), r.get('t'), r.get('candle'),
          entry, stop, target, pos['liq_price'], atr, stop_atr_mult,
          target_r, _finite(r.get('room_r')), info.get('regime_label'),
@@ -621,7 +646,8 @@ def open_paper_trade(conn, venue, symbol, r, plan, now=None,
          pos['notional_usdt'], pos['margin_usdt'], pos['leverage'],
          pos['risk_usdt'], pos['stop_dist_pct'], costs.get('total_r'),
          'OPEN', _now_iso(now),
-         'shrunk' if pos.get('shrunk') else '', tier))
+         'shrunk' if pos.get('shrunk') else '', tier,
+         1 if plan.get('guarantee') else 0))
     _record_attempt(conn, venue, symbol, r.get('direction'), r.get('t'),
                     'OPENED', None, f"trade_id {cur.lastrowid}", now,
                     tier=tier)
@@ -724,7 +750,8 @@ def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
     now = now or datetime.now(timezone.utc)
     rows = conn.execute(
         'SELECT id, direction, signal_t, entry, stop, target, liq_price,'
-        'funding_rate, notional_usdt, risk_pct, tier FROM paper_trades '
+        'funding_rate, notional_usdt, risk_pct, tier, guarantee '
+        'FROM paper_trades '
         "WHERE venue=? AND symbol=? AND status='OPEN'",
         (venue, symbol)).fetchall()
     settled = 0
@@ -733,7 +760,8 @@ def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
                  'entry': row[3], 'stop': row[4], 'target': row[5],
                  'liq_price': row[6], 'funding_rate': row[7],
                  'notional_usdt': row[8], 'risk_pct': row[9],
-                 'tier': row[10] or TIER_STRONG}
+                 'tier': row[10] or TIER_STRONG,
+                 'guarantee': bool(row[11])}
         result = settle_position(trade, bars)
         if result is None:
             continue
@@ -838,6 +866,8 @@ def paper_plan_block(plan):
     ]
     if tier == TIER_CANDIDATE and plan.get('bull_regime'):
         lines.append('（牛市狀態：候選層紙上風險已減半）')
+    if plan.get('guarantee'):
+        lines.append('（保底標的：預期R 未達門檻，紙上風險已減半）')
     if pos.get('shrunk'):
         lines.append('（保證金上限觸發，已自動縮倉）')
     return '\n'.join(lines)
@@ -851,6 +881,8 @@ def paper_close_message(conn, symbol, trade, result, now=None):
                       result['outcome'], result['outcome'])
     tier = trade.get('tier') or TIER_STRONG
     tier_label = '候選層，' if tier == TIER_CANDIDATE else ''
+    if trade.get('guarantee'):
+        tier_label = '候選層保底標的，'
     tier_state = state['tiers'][tier]
     tier_line = ''
     if tier == TIER_CANDIDATE:
@@ -1001,6 +1033,46 @@ def build_weekly_review(conn, now=None, days=7):
             f"{TIER_ZH[tier]}本月：淨 {tier_state['month_net_usdt']:+,.0f} "
             f"USDT／毛虧 {tier_state['month_gross_loss_usdt']:,.0f} USDT"
             f"｜持倉 {tier_state['open_count']} 筆")
+    # 保底標的分開統計（供 100 筆結算再驗證與自動停用判定對照）：
+    # 只有曾開過保底紙上倉時才顯示，保底未啟用過的檢討與上線前一致。
+    try:
+        g_rows = conn.execute(
+            'SELECT net_r, closed_utc, status FROM paper_trades '
+            'WHERE guarantee=1').fetchall()
+    except Exception:
+        g_rows = []
+    if g_rows:
+        g_settled = []
+        g_week = []
+        g_open = 0
+        for net_r, closed_utc, status in g_rows:
+            if status == 'OPEN':
+                g_open += 1
+                continue
+            if status != 'CLOSED':
+                continue
+            g_settled.append(net_r or 0.0)
+            try:
+                closed = datetime.fromisoformat(closed_utc)
+            except (TypeError, ValueError):
+                continue
+            if closed.tzinfo is None:
+                closed = closed.replace(tzinfo=timezone.utc)
+            if closed >= since:
+                g_week.append(net_r or 0.0)
+        g_mean = (sum(g_settled) / len(g_settled)) if g_settled else None
+        g_week_mean = (sum(g_week) / len(g_week)) if g_week else None
+        lines.append(
+            '【保底標的（候選層子集）】'
+            f"本週結算 {len(g_week)} 筆"
+            + (f'，平均 {g_week_mean:+.2f}R' if g_week_mean is not None
+               else '')
+            + f'｜累計結算 {len(g_settled)} 筆'
+            + (f'，平均 {g_mean:+.2f}R' if g_mean is not None else '')
+            + f'｜持倉 {g_open} 筆')
+        lines.append(
+            '保底自動停用門檻：累計結算 >= 10 筆且平均淨 R < -0.30 '
+            '即自動停用保底（門檻 env 可調）。')
     lines.append(
         f"本月累計：淨 {state['month_net_usdt']:+,.0f} USDT／毛虧 "
         f"{state['month_gross_loss_usdt']:,.0f} USDT｜持倉 "

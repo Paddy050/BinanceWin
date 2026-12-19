@@ -371,6 +371,10 @@ def build_candidate_caption(record, structure, targets):
         f"預期R {expected_text}（信心 {info.get('confidence', '—')}）"
         f"｜衍生品確認 {info.get('confirmations', 0)}/3"
         f"｜市場狀態 {info.get('regime_label', '—')}")
+    if entry.get('guarantee'):
+        lines.append('⚠️ 保底標的（低信心，預期R 未達門檻）：'
+                     '今日無標的通過預期R 門檻，此為最佳排名保底，'
+                     '紙上風險已減半，與一般候選分開追蹤。')
     if info.get('bull_regime'):
         lines.append('⚠️ 牛市狀態：候選照列，紙上風險已減半')
     lines.append('候選層歷史期望值低於強訊號層，紙上分開追蹤')

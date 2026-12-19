@@ -25,6 +25,20 @@
 score。不足 N 名只列通過者；0 名通過時發「今日無符合候選門檻
 的標的」並附主要未通過原因，絕不偷偷放寬門檻湊數。
 
+混合保底（2026-12-19 使用者批准，依據
+binancewin-candidate-threshold/REPORT.md 的離線模擬）：當日 0 名
+通過預期 R 門檻時，取最佳排名 1 名為保底標的，僅豁免預期 R
+下限（數據門檻、衍生品、空間、幾何、自動降級檢查一律不
+豁免；預期 R 缺值者不保底——沒有估計就不排名）。保底標的在
+訊息中明確標示「保底標的（低信心，預期R 未達門檻）」並顯示
+實際預期 R，紙上風險減半（見 paper_exec），記帳以 guarantee
+欄位與一般候選分開。自動停用：已結算保底標的達
+CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N 筆且平均淨 R 低於
+CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R 時自動停用保底並在名單
+註明數字（離線模擬顯示保底交易有逆選擇跡象，故設此煞車；
+100 筆候選層結算再驗證時以帶別實際 R 判定去留）。
+CANDIDATE_GUARANTEE_ENABLED=0 時行為與保底上線前一致。
+
 候選池由 worker 每輪掃描組裝（strict 模式列，一標的一列；
 已通過 v2 的強訊號不進候選池——它們屬強訊號層，已即時通知）。
 每日挑選結果寫入 daily_candidates 表（含被紙上風控擋下的
@@ -40,8 +54,8 @@ import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from paper_exec import (REASON_ZH, TIER_CANDIDATE, effective_risk_pct,
-                        plan_position)
+from paper_exec import (CANDIDATE_GUARANTEE_RISK_MULT, REASON_ZH,
+                        TIER_CANDIDATE, effective_risk_pct, plan_position)
 
 TZ_TW = ZoneInfo('Asia/Taipei')
 
@@ -50,9 +64,12 @@ __all__ = [
     'DAILY_CANDIDATE_TOP_N', 'CANDIDATE_MIN_DERIVATIVES',
     'CANDIDATE_MIN_EXPECTED_R', 'CANDIDATE_MIN_ROOM_R',
     'CANDIDATE_MAX_CANDLE_AGE_S', 'CANDIDATE_REASON_ZH',
-    'init_daily_candidates', 'candidate_filter',
-    'select_daily_candidates', 'build_daily_message',
-    'record_daily_picks', 'daily_picks_for_date',
+    'CANDIDATE_GUARANTEE_ENABLED', 'CANDIDATE_GUARANTEE_RISK_MULT',
+    'CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N',
+    'CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R',
+    'init_daily_candidates', 'candidate_filter', 'guarantee_eligible',
+    'select_daily_candidates', 'guarantee_auto_off_status',
+    'build_daily_message', 'record_daily_picks', 'daily_picks_for_date',
 ]
 
 
@@ -92,6 +109,15 @@ CANDIDATE_MIN_EXPECTED_R = _env_float('CANDIDATE_MIN_EXPECTED_R', -0.05)
 CANDIDATE_MIN_ROOM_R = _env_float('CANDIDATE_MIN_ROOM_R', 1.5)
 # 數據新鮮度上限與 v2 數據門檻一致（120 秒，2026-12-16 定案值）。
 CANDIDATE_MAX_CANDLE_AGE_S = _env_float('CANDIDATE_MAX_CANDLE_AGE_S', 120)
+# 混合保底（2026-12-19 使用者批准）：總開關關閉時行為與保底
+# 上線前逐字一致。風險倍數在 paper_exec（倉位數學），此處 re-export
+# 供訊息與測試引用，env 名相同。
+CANDIDATE_GUARANTEE_ENABLED = _env_bool('CANDIDATE_GUARANTEE_ENABLED', True)
+# 自動停用煞車：已結算保底標的達此筆數且平均淨 R 低於此值即停用。
+CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N = _env_int(
+    'CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N', 10)
+CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R = _env_float(
+    'CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R', -0.30)
 
 # 候選未通過原因碼（機器可讀；data_missing:<特徵> 逐特徵記錄，
 # 統計時歸併為 data_missing）。
@@ -135,7 +161,15 @@ def init_daily_candidates(conn):
         'regime TEXT, regime_label TEXT, score REAL,'
         'bull_regime INTEGER, paper_status TEXT, paper_trade_id INTEGER,'
         'block_reason TEXT, picked_at TEXT,'
+        'guarantee INTEGER DEFAULT 0,'
         'PRIMARY KEY (date_tpe, rank))')
+    # 既有 DB 遷移：補 guarantee 欄（舊列預設 0＝非保底）。
+    cols = {row[1] for row in conn.execute(
+        'PRAGMA table_info(daily_candidates)')}
+    if cols and 'guarantee' not in cols:
+        conn.execute(
+            'ALTER TABLE daily_candidates '
+            'ADD COLUMN guarantee INTEGER DEFAULT 0')
     conn.commit()
 
 
@@ -196,6 +230,20 @@ def candidate_filter(entry):
     return (not reasons), reasons
 
 
+def guarantee_eligible(entry):
+    """該池條目是否可作保底標的：僅預期 R 下限未過，其餘全過。
+
+    判定方式：candidate_filter 的未通過原因恰為 ['expected_r']，
+    且預期 R 有值（缺值不排名、不保底）。數據門檻、衍生品、
+    空間、幾何、自動降級任一未過即不可保底。
+    """
+    info = entry.get('info') or {}
+    if _finite(info.get('expected_r')) is None:
+        return False
+    _ok, reasons = candidate_filter(entry)
+    return reasons == ['expected_r']
+
+
 def _rank_key(entry):
     info = entry.get('info') or {}
     r = entry.get('r') or {}
@@ -206,13 +254,20 @@ def _rank_key(entry):
     )
 
 
-def select_daily_candidates(pool, top_n=None):
+def select_daily_candidates(pool, top_n=None, guarantee_allowed=True):
     """從候選池挑每日前 N 名；回傳 dict。
 
-    回傳 {'picks': [entry...]（已排名，含 rank）, 'passed_count': int,
-    'pool_size': int, 'rejection_counts': {code: n}}。未通過者
-    每個原因碼各計一次（data_missing:<特徵> 歸併為 data_missing）。
-    不足 N 名只回通過者，絕不放寬門檻湊數。
+    回傳 {'picks': [entry...]（已排名，含 rank；保底挑選另含
+    guarantee=True）, 'passed_count': int, 'pool_size': int,
+    'rejection_counts': {code: n}, 'guarantee_pick': bool}。
+    未通過者每個原因碼各計一次（data_missing:<特徵> 歸併為
+    data_missing）。不足 N 名只回通過者。
+
+    混合保底：passed_count 為 0、保底啟用且 guarantee_allowed
+    （自動停用未觸發）時，取最佳排名且 guarantee_eligible 的
+    1 名為保底標的（僅豁免預期 R 下限）；池為空或無合格保底
+    者時 picks 維持空清單，照舊發無標的訊息。guarantee_allowed
+    由呼叫端依 guarantee_auto_off_status 判定；本函式不讀 DB。
     """
     if top_n is None:
         top_n = DAILY_CANDIDATE_TOP_N
@@ -233,12 +288,67 @@ def select_daily_candidates(pool, top_n=None):
         pick = dict(entry)
         pick['rank'] = idx
         picks.append(pick)
+    guarantee_pick = False
+    if (not passed and top_n >= 1 and CANDIDATE_GUARANTEE_ENABLED
+            and guarantee_allowed):
+        eligible = [e for e in pool if guarantee_eligible(e)]
+        if eligible:
+            eligible.sort(key=_rank_key, reverse=True)
+            pick = dict(eligible[0])
+            pick['rank'] = 1
+            pick['guarantee'] = True
+            picks = [pick]
+            guarantee_pick = True
     return {
         'picks': picks,
         'passed_count': len(passed),
         'pool_size': len(pool),
         'rejection_counts': rejection_counts,
+        'guarantee_pick': guarantee_pick,
     }
+
+
+def guarantee_auto_off_status(conn, now=None):
+    """保底自動停用判定：已結算保底標的的平均淨 R 是否觸發煞車。
+
+    讀 paper_trades 中 guarantee=1 且已結算（CLOSED）的 net_r：
+    筆數 >= CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N 且平均 <
+    CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R 時 disabled=True，並把
+    觸發數字寫入 paper_risk_state（key
+    'candidate_guarantee_auto_off'）留痕。紙上表不存在（紙上層
+    未建表）時回傳未觸發。回傳 {'settled_n', 'mean_r', 'disabled',
+    'min_n', 'mean_r_threshold'}。
+    """
+    status = {'settled_n': 0, 'mean_r': None, 'disabled': False,
+              'min_n': CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N,
+              'mean_r_threshold': CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R}
+    try:
+        rows = conn.execute(
+            "SELECT net_r FROM paper_trades WHERE guarantee=1 "
+            "AND status='CLOSED'").fetchall()
+    except Exception:
+        return status
+    values = [r[0] or 0.0 for r in rows]
+    status['settled_n'] = len(values)
+    if values:
+        status['mean_r'] = sum(values) / len(values)
+    if (status['settled_n'] >= CANDIDATE_GUARANTEE_AUTO_OFF_MIN_N
+            and status['mean_r'] is not None
+            and status['mean_r'] < CANDIDATE_GUARANTEE_AUTO_OFF_MEAN_R):
+        status['disabled'] = True
+        try:
+            now = now or datetime.now(timezone.utc)
+            conn.execute(
+                'INSERT OR REPLACE INTO paper_risk_state '
+                '(key,value,updated_utc,tier) VALUES (?,?,?,?)',
+                ('candidate_guarantee_auto_off',
+                 f"settled_n={status['settled_n']} "
+                 f"mean_r={status['mean_r']:.4f}",
+                 now.astimezone(timezone.utc).isoformat(), TIER_CANDIDATE))
+            conn.commit()
+        except Exception:
+            pass
+    return status
 
 
 # --- Telegram 文案 -----------------------------------------------------------
@@ -277,9 +387,18 @@ def build_daily_message(date_tpe, pick_records, selection):
             header,
             f"今日無符合候選門檻的標的（候選池 {selection['pool_size']} 檔）。",
             f"主要未通過原因：{_rejection_summary(selection['rejection_counts'])}",
-            '門檻未自動放寬湊數；強訊號層照常即時通知。',
-            DISCLAIMER,
         ]
+        auto_off = selection.get('guarantee_auto_off') or {}
+        if auto_off.get('disabled'):
+            mean_r = auto_off.get('mean_r')
+            mean_text = f'{mean_r:+.2f}' if mean_r is not None else '—'
+            lines.append(
+                '保底已自動停用：已結算保底標的 '
+                f"{auto_off.get('settled_n', 0)} 筆，平均淨 R {mean_text}"
+                f"（門檻：>= {auto_off.get('min_n', 10)} 筆且平均 < "
+                f"{auto_off.get('mean_r_threshold', -0.30):+.2f} 即停用）。")
+        lines.append('門檻未自動放寬湊數；強訊號層照常即時通知。')
+        lines.append(DISCLAIMER)
         return '\n'.join(lines)
 
     lines = [header]
@@ -314,7 +433,8 @@ def build_daily_message(date_tpe, pick_records, selection):
             lines.append(f'   紙上未開倉（{reason_zh}）')
         else:
             # 紙上層停用：純數學建議倉位，明確註明未開倉。
-            risk_pct = effective_risk_pct(TIER_CANDIDATE, bull)
+            risk_pct = effective_risk_pct(TIER_CANDIDATE, bull,
+                                          bool(entry.get('guarantee')))
             pos, _reason = plan_position(entry_price, stop, direction,
                                          risk_pct=risk_pct)
             if pos is not None:
@@ -328,6 +448,12 @@ def build_daily_message(date_tpe, pick_records, selection):
             f"   預期R {expected_text}（信心 {info.get('confidence', '—')}）"
             f"｜衍生品確認 {info.get('confirmations', 0)}/3"
             f"｜市場狀態 {info.get('regime_label', '—')}")
+        if entry.get('guarantee'):
+            lines.append(
+                '   ⚠️ 保底標的（低信心，預期R 未達門檻）：今日無標的'
+                f'通過預期R 門檻（{CANDIDATE_MIN_EXPECTED_R:+.2f}），'
+                '此為最佳排名保底，紙上風險已減半，'
+                '與一般候選分開追蹤。')
         if bull:
             lines.append('   ⚠️ 牛市狀態：候選照列，紙上風險已減半')
     lines.append(DISCLAIMER)
@@ -359,8 +485,8 @@ def record_daily_picks(conn, date_tpe, pick_records, now=None):
             'date_tpe,rank,venue,symbol,direction,signal_t,entry,stop,'
             'target,stop_dist_pct,expected_r,confidence,derivatives,'
             'regime,regime_label,score,bull_regime,paper_status,'
-            'paper_trade_id,block_reason,picked_at) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'paper_trade_id,block_reason,picked_at,guarantee) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (date_tpe, entry.get('rank'), entry.get('venue'),
              entry.get('symbol'), r.get('direction'), r.get('t'),
              entry_price, stop, _finite(r.get('target')), stop_dist_pct,
@@ -369,7 +495,8 @@ def record_daily_picks(conn, date_tpe, pick_records, now=None):
              info.get('regime_label'), _finite(r.get('score')),
              1 if info.get('bull_regime') else 0,
              record.get('paper_status'), record.get('paper_trade_id'),
-             record.get('block_reason'), picked_at))
+             record.get('block_reason'), picked_at,
+             1 if entry.get('guarantee') else 0))
         written += 1
     conn.commit()
     return written
@@ -381,7 +508,7 @@ def daily_picks_for_date(conn, date_tpe):
             'signal_t', 'entry', 'stop', 'target', 'stop_dist_pct',
             'expected_r', 'confidence', 'derivatives', 'regime',
             'regime_label', 'score', 'bull_regime', 'paper_status',
-            'paper_trade_id', 'block_reason', 'picked_at')
+            'paper_trade_id', 'block_reason', 'picked_at', 'guarantee')
     rows = conn.execute(
         f"SELECT {','.join(cols)} FROM daily_candidates "
         'WHERE date_tpe=? ORDER BY rank', (date_tpe,)).fetchall()

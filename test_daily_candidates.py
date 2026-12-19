@@ -11,8 +11,10 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+import daily_candidates
 from daily_candidates import (build_daily_message, candidate_filter,
-                              daily_picks_for_date, init_daily_candidates,
+                              daily_picks_for_date, guarantee_auto_off_status,
+                              guarantee_eligible, init_daily_candidates,
                               record_daily_picks, select_daily_candidates)
 from paper_exec import (REASON_DAILY_STOP, REASON_DAILY_STOP_COMBINED,
                         REASON_MAX_SAME_DIR, REASON_MONTHLY_CAP_NET,
@@ -190,7 +192,12 @@ class TestSelection(unittest.TestCase):
             make_entry('CCC-USDT-SWAP', expected_r=-0.2),
         ]
         sel = select_daily_candidates(pool)
-        self.assertEqual(sel['picks'], [])
+        # 2026-12-19 混合保底：CCC 僅預期 R 未過，成為保底標的。
+        self.assertEqual(sel['passed_count'], 0)
+        self.assertTrue(sel['guarantee_pick'])
+        self.assertEqual([p['symbol'] for p in sel['picks']],
+                         ['CCC-USDT-SWAP'])
+        self.assertTrue(sel['picks'][0]['guarantee'])
         self.assertEqual(sel['rejection_counts']['data_missing'], 2)
         self.assertEqual(sel['rejection_counts']['derivatives'], 1)
         self.assertEqual(sel['rejection_counts']['expected_r'], 1)
@@ -494,6 +501,219 @@ class TestMigrationAndDisabledPaths(unittest.TestCase):
         self.assertIn(
             "telegram(strong_alert_message(symbol, r, _paper_block), "
             "kind='strong')", src)
+
+
+def insert_closed_guarantee(conn, net_r, symbol='BTC-USDT-SWAP'):
+    conn.execute(
+        'INSERT INTO paper_trades (venue,symbol,direction,signal_t,entry,'
+        'stop,target,notional_usdt,risk_usdt,risk_pct,status,outcome,'
+        'net_r,gross_r,pnl_usdt,opened_utc,closed_utc,tier,guarantee) '
+        "VALUES ('OKX',?,'偏多',?,100,98,104,625,12.5,2.0,'CLOSED',"
+        "'SL',?,?,?,?,?,?,?)",
+        (symbol, T0, net_r, net_r, net_r * 12.5, NOW.isoformat(),
+         NOW.isoformat(), TIER_CANDIDATE, 1))
+    conn.commit()
+
+
+class TestGuaranteePick(unittest.TestCase):
+    """混合保底（2026-12-19 使用者批准）：零通過取最佳 1 名。"""
+
+    def test_zero_pass_day_produces_one_guarantee_pick(self):
+        pool = [
+            make_entry('AAA-USDT-SWAP', expected_r=-0.30),
+            make_entry('BBB-USDT-SWAP', expected_r=-0.08),
+            make_entry('CCC-USDT-SWAP', expected_r=-0.15),
+        ]
+        sel = select_daily_candidates(pool)
+        self.assertEqual(sel['passed_count'], 0)
+        self.assertTrue(sel['guarantee_pick'])
+        self.assertEqual(len(sel['picks']), 1)
+        pick = sel['picks'][0]
+        self.assertEqual(pick['symbol'], 'BBB-USDT-SWAP')  # 預期 R 最高
+        self.assertEqual(pick['rank'], 1)
+        self.assertTrue(pick['guarantee'])
+
+    def test_normal_day_unaffected(self):
+        pool = [
+            make_entry('AAA-USDT-SWAP', expected_r=0.02),
+            make_entry('BBB-USDT-SWAP', expected_r=-0.20),
+        ]
+        sel = select_daily_candidates(pool)
+        self.assertEqual(sel['passed_count'], 1)
+        self.assertFalse(sel['guarantee_pick'])
+        self.assertEqual([p['symbol'] for p in sel['picks']],
+                         ['AAA-USDT-SWAP'])
+        self.assertNotIn('guarantee', sel['picks'][0])
+
+    def test_empty_pool_still_no_target(self):
+        sel = select_daily_candidates([])
+        self.assertEqual(sel['picks'], [])
+        self.assertFalse(sel['guarantee_pick'])
+        msg = build_daily_message('2026-12-19', [], sel)
+        self.assertIn('今日無符合候選門檻的標的', msg)
+
+    def test_guarantee_requires_non_floor_checks(self):
+        # 數據門檻未過者不可保底；預期 R 缺值不可保底。
+        self.assertFalse(guarantee_eligible(
+            make_entry(missing=['oi_change'], expected_r=-0.2)))
+        self.assertFalse(guarantee_eligible(
+            make_entry(confirmations=0, expected_r=-0.2)))
+        self.assertFalse(guarantee_eligible(
+            make_entry(room_r=1.0, expected_r=-0.2)))
+        self.assertFalse(guarantee_eligible(
+            make_entry(auto_demoted=True, expected_r=-0.2)))
+        self.assertFalse(guarantee_eligible(
+            make_entry(expected_r=None)))
+        self.assertTrue(guarantee_eligible(
+            make_entry(expected_r=-0.2)))
+        pool = [make_entry('AAA-USDT-SWAP', missing=['oi_change'],
+                           expected_r=-0.06),
+                make_entry('BBB-USDT-SWAP', expected_r=-0.40)]
+        sel = select_daily_candidates(pool)
+        self.assertEqual([p['symbol'] for p in sel['picks']],
+                         ['BBB-USDT-SWAP'])
+
+    def test_guarantee_risk_halved_and_flagged(self):
+        self.assertEqual(
+            effective_risk_pct(TIER_CANDIDATE, False, guarantee=True),
+            0.125)
+        self.assertEqual(
+            effective_risk_pct(TIER_CANDIDATE, True, guarantee=True),
+            0.0625)
+        conn = fresh_conn()
+        entry = make_entry('BBB-USDT-SWAP', expected_r=-0.08)
+        entry['rank'] = 1
+        entry['guarantee'] = True
+        plan = plan_paper_trade(conn, 'OKX', 'BBB-USDT-SWAP', entry['r'],
+                                now=NOW, tier=TIER_CANDIDATE,
+                                guarantee=True)
+        self.assertTrue(plan['executable'], plan)
+        self.assertTrue(plan['guarantee'])
+        self.assertAlmostEqual(plan['position']['risk_usdt'], 12.5)
+        self.assertAlmostEqual(plan['position']['notional_usdt'], 625.0)
+        tid = open_paper_trade(conn, 'OKX', 'BBB-USDT-SWAP', entry['r'],
+                               plan, now=NOW, tier=TIER_CANDIDATE)
+        row = conn.execute(
+            'SELECT guarantee, risk_usdt FROM paper_trades WHERE id=?',
+            (tid,)).fetchone()
+        self.assertEqual(row[0], 1)
+        self.assertAlmostEqual(row[1], 12.5)
+        sel = {'pool_size': 3, 'passed_count': 0,
+               'rejection_counts': {'expected_r': 3},
+               'guarantee_pick': True}
+        msg = build_daily_message(
+            '2026-12-19',
+            [{'entry': entry, 'plan': plan, 'paper_status': 'planned'}],
+            sel)
+        self.assertIn('保底標的（低信心，預期R 未達門檻）', msg)
+        self.assertIn('預期R -0.0800', msg)
+        self.assertIn('紙上倉位 625 USDT', msg)
+
+    def test_guarantee_can_be_risk_blocked_and_recorded(self):
+        conn = fresh_conn()
+        insert_closed(conn, pnl=-50.0, net_r=-2.0, tier=TIER_CANDIDATE)
+        entry = make_entry('BBB-USDT-SWAP', expected_r=-0.08)
+        entry['rank'] = 1
+        entry['guarantee'] = True
+        plan = plan_paper_trade(conn, 'OKX', 'BBB-USDT-SWAP', entry['r'],
+                                now=NOW, tier=TIER_CANDIDATE,
+                                guarantee=True)
+        self.assertEqual(plan['reason'], REASON_DAILY_STOP)
+        record_daily_picks(
+            conn, '2026-12-19',
+            [{'entry': entry, 'paper_status': 'blocked',
+              'paper_trade_id': None, 'block_reason': plan['reason']}],
+            now=NOW)
+        rows = daily_picks_for_date(conn, '2026-12-19')
+        self.assertEqual(rows[0]['guarantee'], 1)
+        self.assertEqual(rows[0]['paper_status'], 'blocked')
+        self.assertEqual(rows[0]['block_reason'], REASON_DAILY_STOP)
+
+    def test_auto_off_triggers_at_threshold(self):
+        conn = fresh_conn()
+        for i in range(9):
+            insert_closed_guarantee(conn, -0.5, symbol=f'S{i}-USDT-SWAP')
+        status = guarantee_auto_off_status(conn, now=NOW)
+        self.assertEqual(status['settled_n'], 9)
+        self.assertFalse(status['disabled'])  # 未滿 10 筆不觸發
+        insert_closed_guarantee(conn, -0.5, symbol='S9-USDT-SWAP')
+        status = guarantee_auto_off_status(conn, now=NOW)
+        self.assertEqual(status['settled_n'], 10)
+        self.assertAlmostEqual(status['mean_r'], -0.5)
+        self.assertTrue(status['disabled'])
+        row = conn.execute(
+            "SELECT value FROM paper_risk_state "
+            "WHERE key='candidate_guarantee_auto_off'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertIn('settled_n=10', row[0])
+        # 觸發後保底不再產生挑選，訊息註明已自動停用。
+        pool = [make_entry('AAA-USDT-SWAP', expected_r=-0.2)]
+        sel = select_daily_candidates(pool, guarantee_allowed=False)
+        self.assertEqual(sel['picks'], [])
+        sel['guarantee_auto_off'] = status
+        msg = build_daily_message('2026-12-19', [], sel)
+        self.assertIn('保底已自動停用', msg)
+        self.assertIn('已結算保底標的 10 筆', msg)
+        self.assertIn('平均淨 R -0.50', msg)
+
+    def test_auto_off_not_triggered_when_mean_ok(self):
+        conn = fresh_conn()
+        for i in range(10):
+            insert_closed_guarantee(conn, -0.1, symbol=f'S{i}-USDT-SWAP')
+        status = guarantee_auto_off_status(conn, now=NOW)
+        self.assertEqual(status['settled_n'], 10)
+        self.assertAlmostEqual(status['mean_r'], -0.1)
+        self.assertFalse(status['disabled'])
+
+    def test_weekly_review_reports_guarantee_separately(self):
+        conn = fresh_conn()
+        insert_closed_guarantee(conn, -0.5)
+        insert_closed_guarantee(conn, 1.0, symbol='ETH-USDT-SWAP')
+        review = build_weekly_review(conn, NOW)
+        self.assertIn('【保底標的（候選層子集）】', review)
+        self.assertIn('累計結算 2 筆', review)
+        self.assertIn('平均 +0.25R', review)
+        self.assertIn('保底自動停用門檻', review)
+
+    def test_guarantee_migration_on_old_db(self):
+        conn = sqlite3.connect(':memory:')
+        conn.execute(
+            'CREATE TABLE daily_candidates (date_tpe TEXT NOT NULL, '
+            'rank INTEGER NOT NULL, symbol TEXT, '
+            'PRIMARY KEY (date_tpe, rank))')
+        conn.execute(
+            "INSERT INTO daily_candidates VALUES ('2026-12-18',1,"
+            "'BTC-USDT-SWAP')")
+        conn.commit()
+        init_daily_candidates(conn)
+        row = conn.execute(
+            'SELECT guarantee FROM daily_candidates').fetchone()
+        self.assertEqual(row[0], 0)
+        init_paper(conn)
+        cols = {r[1] for r in conn.execute(
+            'PRAGMA table_info(paper_trades)')}
+        self.assertIn('guarantee', cols)
+
+    def test_disabled_restores_old_behavior(self):
+        pool = [
+            make_entry('AAA-USDT-SWAP', missing=['oi_change_24h',
+                                                 'cvd_proxy']),
+            make_entry('BBB-USDT-SWAP', confirmations=0),
+            make_entry('CCC-USDT-SWAP', expected_r=-0.2),
+        ]
+        original = daily_candidates.CANDIDATE_GUARANTEE_ENABLED
+        try:
+            daily_candidates.CANDIDATE_GUARANTEE_ENABLED = False
+            sel = select_daily_candidates(pool)
+        finally:
+            daily_candidates.CANDIDATE_GUARANTEE_ENABLED = original
+        self.assertEqual(sel['picks'], [])
+        self.assertFalse(sel['guarantee_pick'])
+        self.assertEqual(sel['rejection_counts']['expected_r'], 1)
+        msg = build_daily_message('2026-12-19', [], sel)
+        self.assertIn('今日無符合候選門檻的標的', msg)
+        self.assertNotIn('保底', msg)
+        self.assertIn('門檻未自動放寬湊數；強訊號層照常即時通知。', msg)
 
 
 if __name__ == '__main__':
