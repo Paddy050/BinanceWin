@@ -184,6 +184,94 @@ class CaptionTests(unittest.TestCase):
         self.assertGreater(len(png), 10000)
 
 
+class DirectionVocabularyTests(unittest.TestCase):
+    """方向詞彙正規化：worker 傳「偏多／偏空」與圖表層
+    「做多／做空」必須得到相同結果（2026-12-19 修復：
+    修復前「偏多」被誤判為空，標題、區間帶與分段止盈
+    方向全反）。"""
+
+    def test_is_long_vocabularies(self):
+        for d in ('做多', '偏多', 'long', 'LONG', ' 做多 '):
+            self.assertTrue(sc.is_long(d), d)
+        for d in ('做空', '偏空', 'short', 'SHORT', None, '', 1):
+            self.assertFalse(sc.is_long(d), d)
+
+    def test_staged_targets_worker_vocabulary(self):
+        self.assertEqual(sc.staged_targets(100, 95, '偏多'),
+                         sc.staged_targets(100, 95, '做多'))
+        self.assertTrue(all(p > 100 for _, p, _ in
+                            sc.staged_targets(100, 95, '偏多')))
+        self.assertEqual(sc.staged_targets(100, 105, '偏空'),
+                         sc.staged_targets(100, 105, '做空'))
+        self.assertTrue(all(p < 100 for _, p, _ in
+                            sc.staged_targets(100, 105, '偏空')))
+
+    def test_structure_level_worker_vocabulary(self):
+        st = {'resistance': {'low': 106.0, 'high': 108.0},
+              'support': {'low': 92.0, 'high': 94.0}}
+        self.assertEqual(sc.structure_level(st, '偏多'), 106.0)
+        self.assertEqual(sc.structure_level(st, '做多'), 106.0)
+        self.assertEqual(sc.structure_level(st, '偏空'), 94.0)
+        self.assertEqual(sc.structure_level(st, '做空'), 94.0)
+
+    def test_trendline_worker_vocabulary(self):
+        st = {'swing_lows': [(1, 90.0), (5, 94.0)],
+              'swing_highs': [(2, 110.0), (6, 106.0)]}
+        self.assertEqual(sc.trendline_points(st, '偏多'),
+                         sc.trendline_points(st, '做多'))
+        self.assertEqual(sc.trendline_points(st, '偏多'),
+                         [(1, 90.0), (5, 94.0)])
+        self.assertEqual(sc.trendline_points(st, '偏空'),
+                         [(2, 110.0), (6, 106.0)])
+
+    def _render_capture(self, direction):
+        """渲染並攔截標題與區間帶，驗證方向選擇。"""
+        from unittest import mock
+        import matplotlib.axes
+        closes = zigzag([100, 90, 100, 94, 103, 97, 105, 100, 108],
+                        per=8)
+        rows = make_candles(closes)
+        st = sc.analyze_structure(rows)
+        st['resistance'] = {'center': 115.0, 'low': 114.0,
+                            'high': 116.0}
+        st['support'] = {'center': 85.0, 'low': 84.0, 'high': 86.0}
+        titles, spans = [], []
+        orig_title = matplotlib.axes.Axes.set_title
+        orig_span = matplotlib.axes.Axes.axhspan
+
+        def cap_title(self, label, *a, **k):
+            titles.append(label)
+            return orig_title(self, label, *a, **k)
+
+        def cap_span(self, ymin, ymax, *a, **k):
+            spans.append((ymin, ymax))
+            return orig_span(self, ymin, ymax, *a, **k)
+
+        with mock.patch.object(matplotlib.axes.Axes, 'set_title',
+                               cap_title), \
+                mock.patch.object(matplotlib.axes.Axes, 'axhspan',
+                                  cap_span):
+            png = sc.render_chart_png(
+                rows, 'BTC-USDT-SWAP', direction, 100, 95,
+                sc.staged_targets(100, 95, direction), st, 'STRONG')
+        self.assertTrue(png.startswith(b'\x89PNG'))
+        return titles, spans
+
+    def test_render_title_and_zone_worker_vocabulary(self):
+        titles, spans = self._render_capture('偏多')
+        self.assertIn('LONG', titles[0])
+        self.assertEqual(spans, [(114.0, 116.0)])
+        titles, spans = self._render_capture('做多')
+        self.assertIn('LONG', titles[0])
+        self.assertEqual(spans, [(114.0, 116.0)])
+        titles, spans = self._render_capture('偏空')
+        self.assertIn('SHORT', titles[0])
+        self.assertEqual(spans, [(84.0, 86.0)])
+        titles, spans = self._render_capture('做空')
+        self.assertIn('SHORT', titles[0])
+        self.assertEqual(spans, [(84.0, 86.0)])
+
+
 class FakeResponse:
     def __init__(self, status=200, ok=True):
         self.status_code = status
@@ -277,6 +365,43 @@ class WorkerChartPathTests(unittest.TestCase):
         self.assertEqual(len(self.photos), 1)
         self.assertEqual(self.photos[0][1], 'caption text')
         self.assertEqual(self.sent, [])
+
+    def test_worker_vocabulary_long_targets_above_entry(self):
+        # worker 實際傳入 r['direction']='偏多'：caption_builder
+        # 收到的分段止盈必須在進場上方（修復前被誤判為空，
+        # TP 全落在進場下方）。
+        w = self.worker
+        w.candles = lambda *a, **k: self._df()
+        seen = {}
+
+        def builder(st, tg):
+            seen['targets'] = tg
+            return 'cap', 'short'
+
+        r = {'direction': '偏多', 'price': 100.0, 'stop': 95.0}
+        ok = w.send_signal_with_chart(
+            'OKX', 'BTC-USDT-SWAP', r, builder, 'STRONG',
+            'strong', 'fallback text')
+        self.assertTrue(ok)
+        self.assertTrue(seen['targets'])
+        self.assertTrue(all(p > 100 for _, p, _ in seen['targets']))
+
+    def test_worker_vocabulary_short_targets_below_entry(self):
+        w = self.worker
+        w.candles = lambda *a, **k: self._df()
+        seen = {}
+
+        def builder(st, tg):
+            seen['targets'] = tg
+            return 'cap', 'short'
+
+        r = {'direction': '偏空', 'price': 100.0, 'stop': 105.0}
+        ok = w.send_signal_with_chart(
+            'OKX', 'BTC-USDT-SWAP', r, builder, 'STRONG',
+            'strong', 'fallback text')
+        self.assertTrue(ok)
+        self.assertTrue(seen['targets'])
+        self.assertTrue(all(p < 100 for _, p, _ in seen['targets']))
 
     def test_long_caption_splits(self):
         w = self.worker

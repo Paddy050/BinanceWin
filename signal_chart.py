@@ -20,6 +20,11 @@ R 等風險欄位全部保留。
 設定（環境變數）：SIGNAL_CHART_ENABLED（預設開，"0" 停用）、
 CHART_TIMEFRAME（預設 1h）、CHART_CANDLES（預設 120）。
 停用時 worker 走原訊息路徑，文字逐字不變。
+
+方向詞彙：worker 的 r['direction'] 為「偏多／偏空」，本模組
+以 is_long() 正規化（做多／偏多／long 皆為多），所有方向
+判斷（趨勢線、結構位、分段止盈、區間帶、圖表標題）都經
+is_long，呼叫端傳任一詞彙結果一致。
 """
 import io
 import logging
@@ -41,6 +46,19 @@ STRUCTURE_LOOKBACK = 30
 ZONE_MIN_PCT = 0.003
 ZONE_ATR_MULT = 0.25
 TP_R_MULTIPLES = (1.0, 1.5, 2.0)
+
+
+_LONG_DIRECTIONS = {'做多', '偏多', 'long'}
+
+
+def is_long(direction):
+    """方向正規化：worker 的 r['direction'] 用「偏多／偏空」、
+    本模組原用「做多／做空」，兩種詞彙（及 long／short）皆
+    接受，呼叫端傳哪一種都正確。未知值回 False（沿用原
+    「非做多即做空」的 else 語意，不改變既有行為）。"""
+    if not isinstance(direction, str):
+        return False
+    return direction.strip().lower() in _LONG_DIRECTIONS
 
 
 def _finite(v):
@@ -223,7 +241,7 @@ def _zone(swings, price, atr, above):
 def trendline_points(structure, direction):
     """趨勢線兩點：多單取最後兩個波段低點，空單取最後兩個波段
     高點；不足兩點回 None。回傳 [(i1,p1),(i2,p2)]。"""
-    pts = (structure.get('swing_lows') if direction == '做多'
+    pts = (structure.get('swing_lows') if is_long(direction)
            else structure.get('swing_highs')) or []
     if len(pts) < 2:
         return None
@@ -233,7 +251,7 @@ def trendline_points(structure, direction):
 def structure_level(structure, direction):
     """分段止盈封頂用的結構位：多單取壓力區下緣，空單取支撐區
     上緣；無區間回 None。"""
-    if direction == '做多':
+    if is_long(direction):
         z = structure.get('resistance')
         return z['low'] if z else None
     z = structure.get('support')
@@ -252,7 +270,7 @@ def staged_targets(entry, stop, direction, struct_level=None):
     if entry is None or stop is None or entry == stop:
         return []
     risk = abs(entry - stop)
-    sign = 1.0 if direction == '做多' else -1.0
+    sign = 1.0 if is_long(direction) else -1.0
     struct_r = None
     sl = _finite(struct_level)
     if sl is not None and (sl - entry) * sign > 0:
@@ -472,7 +490,7 @@ def render_chart_png(candles, symbol, direction, entry, stop, targets,
             ax.plot([x1, xe], [y1, ye], color='#1e88e5', linewidth=1.4,
                     zorder=4)
 
-    zone = (structure.get('resistance') if direction == '做多'
+    zone = (structure.get('resistance') if is_long(direction)
             else structure.get('support'))
     if zone:
         ax.axhspan(zone['low'], zone['high'], color='#ef5350',
@@ -501,7 +519,7 @@ def render_chart_png(candles, symbol, direction, entry, stop, targets,
                 bbox=dict(boxstyle='round,pad=0.25', facecolor='#26a69a',
                           edgecolor='none'), zorder=6)
 
-    dir_en = 'LONG' if direction == '做多' else 'SHORT'
+    dir_en = 'LONG' if is_long(direction) else 'SHORT'
     ax.set_title(f'{symbol} · 1h · {dir_en} · {tier_label}',
                  fontsize=13, loc='left')
     ax.set_xlim(-1, n + 14)
