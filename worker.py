@@ -53,9 +53,28 @@ from daily_candidates import (CANDIDATE_GUARANTEE_ENABLED,
 # signal_chart.py。
 from signal_chart import (CHART_CANDLES, CHART_TIMEFRAME,
                           SIGNAL_CHART_ENABLED, analyze_structure,
-                          build_candidate_caption, build_strong_caption,
-                          narrative_line, render_chart_png,
-                          staged_targets, structure_level)
+                          build_candidate_caption,
+                          build_early_breakout_caption,
+                          build_strong_caption, narrative_line,
+                          render_chart_png, staged_targets,
+                          structure_level)
+# 早期突破觀察（2026-12-19 使用者批准，影子量測）：築底突破
+# 初期（4h 區間突破＋RVOL>=1.8＋24h 漲幅<15%）即時發觀察
+# 通知並記錄 4h/12h/24h 結果，累積 20 次觸發後評估。不是
+# 進場訊號、不開紙上倉、不影響 v2／候選層門檻。
+# EARLY_BREAKOUT_ENABLED=0 時不建表、不評估、不通知。
+# 見 early_breakout.py。
+from early_breakout import (EARLY_BREAKOUT_COOLDOWN_HOURS,
+                            EARLY_BREAKOUT_ENABLED,
+                            EARLY_BREAKOUT_RVOL_MIN,
+                            build_early_breakout_message,
+                            build_early_breakout_review_section,
+                            early_breakout_cooldown_ok,
+                            evaluate_early_breakout,
+                            init_early_breakout,
+                            open_early_breakout_symbols,
+                            record_early_breakout_trigger,
+                            update_early_breakout_outcomes)
 
 import requests
 import numpy as np
@@ -578,6 +597,47 @@ def send_signal_with_chart(venue, symbol, r, caption_builder,
              kind=kind)
     return True
 
+def send_early_breakout_alert(venue, symbol, metrics):
+    """送出早期突破觀察通知；回傳是否送達。
+
+    附圖路徑沿用強訊號的 fallback 紀律：抓 1h K 線→結構
+    分析→繪圖→sendPhoto，任一步失敗改送純文字；caption
+    超限時照片帶短 caption、完整文字補發。圖表方向傳
+    '做多'（signal_chart 的方向詞彙；本層觸發為上行突破）。
+    純文字也失敗（Telegram 重試耗盡）回傳 False，呼叫端
+    照常記帳並標記 notified=0，冷卻照常消耗（量測紀錄
+    以觸發為準，不因通知失敗重複觸發）。
+    """
+    text = build_early_breakout_message(symbol, metrics)
+    if SIGNAL_CHART_ENABLED:
+        try:
+            df = candles(venue, symbol, CHART_TIMEFRAME, CHART_CANDLES)
+            structure = analyze_structure(df)
+            caption = build_early_breakout_caption(symbol, metrics,
+                                                   structure)
+            photo = render_chart_png(df, symbol, '做多',
+                                     metrics['trigger_close'], None, [],
+                                     structure, 'EARLY BREAKOUT')
+            short = '\n'.join(caption.split('\n')[:2])
+            cap, followup = _chart_caption_split(caption, short)
+            telegram_photo(photo, cap, kind='early_breakout')
+            if followup:
+                try:
+                    telegram(followup, kind='early_breakout')
+                except Exception:
+                    LOG.warning('early breakout caption followup '
+                                'failed %s', symbol)
+            return True
+        except Exception:
+            LOG.warning('early breakout chart failed, fallback to '
+                        'text %s', symbol)
+    try:
+        telegram(text, kind='early_breakout')
+        return True
+    except Exception:
+        LOG.warning('early breakout alert delivery failed %s', symbol)
+        return False
+
 # radar56 在自己的執行緒跑，沿用獨立 Session，避免與主掃描共用
 # 連線池；發送邏輯（逾時／重試／log）與主路徑一致。
 _RADAR56_HTTP = requests.Session()
@@ -888,6 +948,10 @@ def scan_once():
     stats=dict(venue=venue or 'NONE',attempted=0,successful=0,crypto_listed=0,equity_matched=0,equity_missing=EQUITY_SYMBOLS[:],equity_verified=0,equity_unverified=[],candidates=0,watch=0,sent=0,errors=0,notes=notes)
     stats.update(watch_rows=[], rejection_counts={}, diagnosed=0, v2_demoted=0,
                  v2_demotion_reasons={}, candidate_pool_size=0)
+    if EARLY_BREAKOUT_ENABLED:
+        # 早期突破觀察：本輪觸發數（停用時不加此鍵，Scan
+        # complete 輸出與上線前一致）。
+        stats['early_breakout']=0
     candidate_pool=[]
     # v2 自動降級狀態：每小時由 main() 檢查後寫入 state，這裡讀一次。
     v2_auto_demoted = get_state('v2_auto_demote') == '1'
@@ -908,6 +972,14 @@ def scan_once():
             with sqlite3.connect(DB,timeout=30) as _pc:
                 pending=list(dict.fromkeys(pending+open_paper_symbols(_pc)))
         except Exception:LOG.warning('paper pending symbols failed')
+    if EARLY_BREAKOUT_ENABLED:
+        # 早期突破未定案觸發的標的也要抓 K 線更新結果，即使
+        # 已不在本輪熱門名單（24h 窗口內必須跟完）。
+        try:
+            with sqlite3.connect(DB,timeout=30) as _ec:
+                pending=list(dict.fromkeys(
+                    pending+open_early_breakout_symbols(_ec)))
+        except Exception:LOG.warning('early breakout pending symbols failed')
     stats['regime']='多頭' if btc==1 else '空頭' if btc==-1 else '震盪' if btc==0 else '未知'
     ranked=[]; universe=list(dict.fromkeys(symbols+extras))
     for symbol in list(dict.fromkeys(universe+pending)):
@@ -926,6 +998,46 @@ def scan_once():
                         settle_paper(_pc,venue,symbol,_bars,
                                      notify=lambda m: telegram(m,kind='paper'))
                 except Exception:LOG.warning('paper settle failed %s',symbol)
+            if EARLY_BREAKOUT_ENABLED:
+                # 早期突破觀察（影子量測）：與紙上結算共用同一份
+                # 已收盤 15m K 線，不額外抓取、不增加 OKX 請求。
+                # 結果更新對所有抓到 K 線的標的執行（含 pending
+                # 補抓者）；觸發評估只對本輪 universe 標的。觸發
+                # 先查冷卻、通知後記帳（notified 記錄送達與否）。
+                # 本層出錯只寫 warning，絕不拖垮掃描與強訊號。
+                try:
+                    _eb_bars=[{'open_ms':int(b.open_ms),
+                               'close_ms':int(b.close_ms),
+                               'open':float(b.open),'high':float(b.high),
+                               'low':float(b.low),'close':float(b.close),
+                               'quote_volume':float(b.quote_volume)}
+                              for b in d.itertuples()]
+                    with sqlite3.connect(DB,timeout=30) as _ec:
+                        update_early_breakout_outcomes(_ec,symbol,_eb_bars)
+                        # 觸發評估加新鮮度守門（與 assess 同門檻）：
+                        # K 線過舊時不觸發，避免場館數據延遲時
+                        # 遲到通知；結果更新不受此限（用歷史根）。
+                        _eb_fresh=(time.time()*1000
+                                   -int(d.iloc[-1].close_ms)
+                                   <=MAX_CANDLE_AGE_MIN*60000)
+                        if symbol in universe and _eb_fresh:
+                            _eb_metrics=evaluate_early_breakout(_eb_bars)
+                            if _eb_metrics is not None and \
+                                    early_breakout_cooldown_ok(
+                                        _ec,symbol,
+                                        _eb_metrics['trigger_ts']):
+                                _eb_notified=send_early_breakout_alert(
+                                    venue,symbol,_eb_metrics)
+                                record_early_breakout_trigger(
+                                    _ec,symbol,_eb_metrics,_eb_notified)
+                                stats['early_breakout']+=1
+                                LOG.info('early breakout %s close=%s '
+                                         'rvol=%.2f notified=%s',
+                                         symbol,
+                                         _eb_metrics['trigger_close'],
+                                         _eb_metrics['rvol'],
+                                         _eb_notified)
+                except Exception:LOG.warning('early breakout failed %s',symbol)
             if symbol not in universe:stats['successful']+=1;continue
             h=candles(venue,symbol,'1h',110);f=candles(venue,symbol,'4h',110);m=candles(venue,symbol,'5m',110)
             if min(map(len,(d,h,f,m)))<40 or time.time()*1000-int(d.iloc[-1].close_ms)>MAX_CANDLE_AGE_MIN*60000:raise MarketError('stale/short history')
@@ -1356,6 +1468,19 @@ def main():
     if SIGNAL_CHART_ENABLED:
         LOG.info('signal chart layer enabled (%s, %s candles)',
                  CHART_TIMEFRAME, CHART_CANDLES)
+    if EARLY_BREAKOUT_ENABLED:
+        # 早期突破觀察建表（影子量測）；失敗不拖垮 worker，
+        # 本層停用但掃描與其他通知照常。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _ec:
+                init_early_breakout(_ec)
+            LOG.info('early breakout observation enabled (shadow '
+                     'measurement only, RVOL>=%.1f, cooldown %sh)',
+                     EARLY_BREAKOUT_RVOL_MIN,
+                     EARLY_BREAKOUT_COOLDOWN_HOURS)
+        except Exception: LOG.warning('early breakout init failed; layer disabled this run')
+    else:
+        LOG.info('early breakout observation disabled')
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:
@@ -1445,6 +1570,18 @@ def main():
                 try:
                     with sqlite3.connect(DB,timeout=30) as _pc:
                         _review=build_weekly_review(_pc)
+                        if EARLY_BREAKOUT_ENABLED:
+                            # 早期突破影子段：本週無觸發時回空
+                            # 字串，週檢討與上線前逐字一致。
+                            try:
+                                _eb_section=(
+                                    build_early_breakout_review_section(
+                                        _pc))
+                                if _eb_section:
+                                    _review=_review+'\n\n'+_eb_section
+                            except Exception:
+                                LOG.warning('early breakout review '
+                                            'section failed')
                     telegram(_review, kind='paper')
                     set_state('last_paper_review_week',_week_key)
                     LOG.info('Paper weekly review sent for %s',_week_key)

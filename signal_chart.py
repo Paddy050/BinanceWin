@@ -383,6 +383,36 @@ def build_candidate_caption(record, structure, targets):
     return '\n'.join(lines)
 
 
+def build_early_breakout_caption(symbol, metrics, structure):
+    """早期突破觀察圖表 caption：敘述開頭，突破量測欄位齊全。
+
+    與 early_breakout.build_early_breakout_message 欄位對齊；
+    明確標示影子量測、非進場訊號，不附止損／止盈（本層不
+    產生交易計畫）。metrics 為 early_breakout.evaluate_early_
+    breakout 的回傳 dict。
+    """
+    dist = metrics.get('dist_above_base_low_pct')
+    dist_text = f'+{dist:.2f}%' if dist is not None else '—'
+    atr_pctile = metrics.get('atr_pctile')
+    atr_text = f'{atr_pctile:.2f}' if atr_pctile is not None else '—'
+    width = metrics.get('base_width_pct')
+    width_text = f'{width:.2f}%' if width is not None else '—'
+    lines = [
+        f'🔭 早期突破觀察（影子量測，非進場訊號）｜{symbol}',
+        narrative_line(symbol, '偏多', structure),
+        f"15m 收盤 {fmt_price(metrics['trigger_close'])} 突破前 4 小時"
+        f"區間高點 {fmt_price(metrics['breakout_level'])}"
+        f"｜距區間低點 {dist_text}",
+        f"RVOL {metrics['rvol']:.2f}×（前 96 根中位數）"
+        f"｜24h 漲跌 {metrics['change_24h_pct']:+.2f}%",
+        f'壓縮背景：ATR14 百分位 {atr_text}｜區間寬度 {width_text}',
+        '影子量測中：不開紙上倉、不作進場依據；累積 20 次觸發後'
+        '以命中率與 MFE/MAE 評估是否升級。',
+        '僅供研究，不自動下單。',
+    ]
+    return '\n'.join(lines)
+
+
 def render_chart_png(candles, symbol, direction, entry, stop, targets,
                      structure, tier_label):
     """繪製 1h K 線圖回傳 PNG bytes（1200×675）。
