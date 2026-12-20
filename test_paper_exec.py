@@ -326,6 +326,143 @@ class TestSettlement(unittest.TestCase):
         self.assertAlmostEqual(result['gross_r'], 0.5)
         self.assertIsNone(close_paper_trade_manual(conn, tid, 101.0, NOW))
 
+    # --- 2026-12-20 結算通知重複修復：通知恰好一次 ---------------------
+
+    def _notified_flag(self, conn, tid):
+        return conn.execute(
+            'SELECT settle_notified FROM paper_trades WHERE id=?',
+            (tid,)).fetchone()[0]
+
+    def test_settle_twice_notifies_once(self):
+        conn = fresh_conn()
+        tid = open_trade(conn)
+        messages = []
+        bars = [bar(15, 100.5, 104.5, 100.0, 104.2)]
+        settled = settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', bars,
+                               now=NOW, notify=messages.append)
+        self.assertEqual(settled, 1)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(self._notified_flag(conn, tid), 1)
+        # 重跑 settle（下一輪掃描）：不重複結算、不重複通知。
+        settled2 = settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', bars,
+                                now=NOW + timedelta(minutes=15),
+                                notify=messages.append)
+        self.assertEqual(settled2, 0)
+        self.assertEqual(len(messages), 1)
+
+    def test_claim_is_single_winner(self):
+        conn = fresh_conn()
+        tid = open_trade(conn)
+        settle_paper(conn, 'OKX', 'BTC-USDT-SWAP',
+                     [bar(15, 100.5, 104.5, 100.0, 104.2)], now=NOW)
+        self.assertTrue(
+            paper_exec._claim_settle_notification(conn, tid))
+        self.assertFalse(
+            paper_exec._claim_settle_notification(conn, tid))
+
+    def test_confirmed_notify_failure_released_and_swept_once(self):
+        from telegram_send import TelegramDeliveryError
+
+        conn = fresh_conn()
+        tid = open_trade(conn)
+        attempts = []
+
+        def failing_notify(message):
+            attempts.append(message)
+            raise TelegramDeliveryError('confirmed failure')
+
+        settled = settle_paper(conn, 'OKX', 'BTC-USDT-SWAP',
+                               [bar(15, 100.5, 104.5, 100.0, 104.2)],
+                               now=NOW, notify=failing_notify)
+        self.assertEqual(settled, 1)
+        self.assertEqual(len(attempts), 1)
+        # 確認失敗釋放領取，等待補發掃描。
+        self.assertEqual(self._notified_flag(conn, tid), 0)
+
+        messages = []
+        settled2 = settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', [],
+                                now=NOW + timedelta(minutes=15),
+                                notify=messages.append)
+        self.assertEqual(settled2, 0)
+        self.assertEqual(len(messages), 1)
+        self.assertIn('紙上結算（模擬）', messages[0])
+        self.assertEqual(self._notified_flag(conn, tid), 1)
+
+        # 補發成功後不再重複。
+        settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', [],
+                     now=NOW + timedelta(minutes=30),
+                     notify=messages.append)
+        self.assertEqual(len(messages), 1)
+
+    def test_uncertain_notify_failure_keeps_claim_no_resend(self):
+        from telegram_send import TelegramDeliveryError
+
+        conn = fresh_conn()
+        tid = open_trade(conn)
+
+        def uncertain_notify(message):
+            raise TelegramDeliveryError('may be delivered', uncertain=True)
+
+        settled = settle_paper(conn, 'OKX', 'BTC-USDT-SWAP',
+                               [bar(15, 100.5, 104.5, 100.0, 104.2)],
+                               now=NOW, notify=uncertain_notify)
+        self.assertEqual(settled, 1)
+        # 可能已送達：保留領取，補發掃描不得再發（重複通知成因）。
+        self.assertEqual(self._notified_flag(conn, tid), 1)
+        messages = []
+        settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', [],
+                     now=NOW + timedelta(minutes=15),
+                     notify=messages.append)
+        self.assertEqual(messages, [])
+
+    def test_manual_close_not_swept_for_telegram(self):
+        conn = fresh_conn()
+        tid = open_trade(conn)
+        close_paper_trade_manual(conn, tid, 101.0, NOW)
+        self.assertEqual(self._notified_flag(conn, tid), 1)
+        messages = []
+        settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', [],
+                     now=NOW + timedelta(minutes=15),
+                     notify=messages.append)
+        self.assertEqual(messages, [])
+
+    def test_migration_backfills_closed_rows_as_notified(self):
+        # 舊 schema（無 settle_notified）：已結算列遷移後視為已通知，
+        # 補發掃描不得把歷史結算重送一次；OPEN 列維持 0。
+        conn = sqlite3.connect(':memory:')
+        conn.execute(
+            'CREATE TABLE paper_trades (id INTEGER PRIMARY KEY '
+            'AUTOINCREMENT, venue TEXT, symbol TEXT, direction TEXT, '
+            'signal_t INTEGER, entry REAL, stop REAL, target REAL, '
+            'liq_price REAL, funding_rate REAL, notional_usdt REAL, '
+            'risk_pct REAL, status TEXT DEFAULT \'OPEN\', outcome TEXT, '
+            'exit_price REAL, exit_ms INTEGER, gross_r REAL, net_r REAL, '
+            'pnl_usdt REAL, fees_usdt REAL, slippage_usdt REAL, '
+            'funding_usdt REAL, opened_utc TEXT, closed_utc TEXT, '
+            "tier TEXT DEFAULT 'strong', guarantee INTEGER DEFAULT 0)")
+        conn.execute(
+            "INSERT INTO paper_trades (venue,symbol,direction,signal_t,"
+            "entry,stop,target,notional_usdt,risk_pct,status,outcome,"
+            "gross_r,net_r,pnl_usdt,opened_utc,closed_utc) VALUES "
+            "('OKX','BTC-USDT-SWAP','偏多',?,100,98,104,2500,2.0,"
+            "'CLOSED','SL',-1.0,-1.19,-14.8,?,?)",
+            (T0, NOW.isoformat(), NOW.isoformat()))
+        conn.execute(
+            "INSERT INTO paper_trades (venue,symbol,direction,signal_t,"
+            "entry,stop,target,notional_usdt,risk_pct,status) VALUES "
+            "('OKX','BTC-USDT-SWAP','偏多',?,100,98,104,2500,2.0,'OPEN')",
+            (T0,))
+        conn.commit()
+        init_paper(conn)
+        flags = [r[0] for r in conn.execute(
+            'SELECT settle_notified FROM paper_trades ORDER BY id')]
+        self.assertEqual(flags, [1, 0])
+        messages = []
+        settle_paper(conn, 'OKX', 'BTC-USDT-SWAP', [],
+                     now=NOW + timedelta(minutes=15),
+                     notify=messages.append)
+        self.assertEqual(messages, [])
+
 
 class TestMessagesAndReview(unittest.TestCase):
     def test_plan_block_executable(self):

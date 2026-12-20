@@ -534,14 +534,18 @@ def set_state(key, value):
     with sqlite3.connect(DB, timeout=30) as c:
         c.execute('INSERT OR REPLACE INTO state (key,value) VALUES (?,?)', (key, str(value)))
 
-def telegram(message, kind='notice'):
+def telegram(message, kind='notice', retry_ambiguous=True):
     # 發送走 telegram_send：(connect 5s, read 30s)＋timeout/連線/5xx
     # 重試（2s、5s、10s），最終失敗寫單行 warning 後拋
     # TelegramDeliveryError。成功才回傳，呼叫端「成功才寫冷卻／
     # 狀態」的既有語意不變。kind 只供 log 分類，不改訊息內容。
+    # retry_ambiguous=False（紙上結算通知）：read timeout 等可能
+    # 已送達的模糊失敗不再重試，改拋 uncertain=True 的錯誤，
+    # 避免重試送出第二份（2026-12-20 結算通知重複修復）。
     token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
     return send_telegram_message(token, chat, message, kind=kind,
-                                 post=HTTP.post)
+                                 post=HTTP.post,
+                                 retry_ambiguous=retry_ambiguous)
 
 def telegram_photo(photo_bytes, caption, kind='notice'):
     # sendPhoto 版 telegram()：重試政策相同，caption 超限由
@@ -996,7 +1000,9 @@ def scan_once():
                            for b in d.itertuples()]
                     with sqlite3.connect(DB,timeout=30) as _pc:
                         settle_paper(_pc,venue,symbol,_bars,
-                                     notify=lambda m: telegram(m,kind='paper'))
+                                     notify=lambda m: telegram(
+                                         m,kind='paper',
+                                         retry_ambiguous=False))
                 except Exception:LOG.warning('paper settle failed %s',symbol)
             if EARLY_BREAKOUT_ENABLED:
                 # 早期突破觀察（影子量測）：與紙上結算共用同一份

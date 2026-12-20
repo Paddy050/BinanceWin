@@ -35,11 +35,14 @@ funding_rate 按持有跨過的完整 8 小時期數估算（文件化近似，
 單日停手分層計算（合計 -3R 兩層都停），月上限與同方向上限
 兩層合計。兩層各自累積 100 筆已結算後分開判定邊際，不混合。
 """
+import logging
 import math
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+LOG = logging.getLogger('binancewin')
 
 TZ_TW = ZoneInfo('Asia/Taipei')
 FUNDING_PERIOD_MS = 8 * 3600 * 1000
@@ -170,6 +173,26 @@ def _ensure_guarantee_column(conn):
             'ALTER TABLE paper_trades ADD COLUMN guarantee INTEGER DEFAULT 0')
 
 
+def _ensure_settle_notified_column(conn):
+    """既有 DB 遷移：paper_trades 補 settle_notified 欄。
+
+    結算通知的持久化 claim（2026-12-20 結算通知重複修復）：
+    settle_notified=1 表示該筆結算的 Telegram 通知已被領取
+    （已送出或送出結果不確定），不得再發。遷移當下已 CLOSED
+    的舊列一律回填 1——它們的通知已在舊機制下送出（或刻意
+    未送，如手動結算），補發掃描不得把歷史結算重送一次；
+    仍 OPEN 的列維持 0，未來結算時正常領取。
+    """
+    cols = {row[1] for row in conn.execute('PRAGMA table_info(paper_trades)')}
+    if cols and 'settle_notified' not in cols:
+        conn.execute(
+            'ALTER TABLE paper_trades ADD COLUMN '
+            'settle_notified INTEGER DEFAULT 0')
+        conn.execute(
+            "UPDATE paper_trades SET settle_notified=1 "
+            "WHERE status='CLOSED'")
+
+
 def init_paper(conn):
     """建紙上層資料表（migration-safe，CREATE TABLE IF NOT EXISTS）。
 
@@ -190,7 +213,8 @@ def init_paper(conn):
         'exit_price REAL, exit_ms INTEGER, gross_r REAL, net_r REAL,'
         'pnl_usdt REAL, fees_usdt REAL, slippage_usdt REAL,'
         'funding_usdt REAL, opened_utc TEXT, closed_utc TEXT, note TEXT,'
-        "tier TEXT DEFAULT 'strong', guarantee INTEGER DEFAULT 0)")
+        "tier TEXT DEFAULT 'strong', guarantee INTEGER DEFAULT 0,"
+        'settle_notified INTEGER DEFAULT 0)')
     conn.execute(
         'CREATE TABLE IF NOT EXISTS paper_attempts ('
         'id INTEGER PRIMARY KEY AUTOINCREMENT,'
@@ -211,6 +235,7 @@ def init_paper(conn):
                   'paper_risk_state'):
         _ensure_tier_column(conn, table)
     _ensure_guarantee_column(conn)
+    _ensure_settle_notified_column(conn)
     conn.commit()
 
 
@@ -730,22 +755,102 @@ def settle_position(trade, bars):
     }
 
 
-def _apply_settlement(conn, trade_id, result, now):
-    conn.execute(
+def _apply_settlement(conn, trade_id, result, now, notified=False):
+    """把 OPEN 交易寫入結算結果；回傳是否真的完成狀態轉換。
+
+    UPDATE 帶 status='OPEN' 守門：同一筆交易被重複結算（重跑
+    settle、另一條路徑先結算）時第二次 rowcount=0，不覆寫
+    已結算結果、呼叫端也不得再發通知。notified=True 用於手動
+    結算（paper_cli close 已在主控台回報操作者，維持不發
+    Telegram 結算通知的既有行為，直接標記通知已領取）。
+    """
+    cur = conn.execute(
         "UPDATE paper_trades SET status='CLOSED', outcome=?, exit_price=?,"
         'exit_ms=?, gross_r=?, net_r=?, pnl_usdt=?, fees_usdt=?,'
-        'slippage_usdt=?, funding_usdt=?, closed_utc=? WHERE id=?',
+        'slippage_usdt=?, funding_usdt=?, closed_utc=?, settle_notified=? '
+        "WHERE id=? AND status='OPEN'",
         (result['outcome'], result['exit_price'], result['exit_ms'],
          result['gross_r'], result['net_r'], result['pnl_usdt'],
          result['fees_usdt'], result['slippage_usdt'],
-         result['funding_usdt'], _now_iso(now), trade_id))
+         result['funding_usdt'], _now_iso(now),
+         1 if notified else 0, trade_id))
     conn.commit()
+    return cur.rowcount == 1
+
+
+def _claim_settle_notification(conn, trade_id):
+    """原子領取一筆結算的通知權；領到回 True，否則 False。
+
+    以單一 UPDATE ... WHERE settle_notified=0 完成領取並立即
+    commit：同一筆結算無論被 settle 重跑、補發掃描或未來
+    新增的呼叫路徑碰到幾次，只有第一次領取成功者能發送，
+    其餘一律跳過——通知發射點因此在資料層唯一。
+    """
+    cur = conn.execute(
+        'UPDATE paper_trades SET settle_notified=1 '
+        "WHERE id=? AND status='CLOSED' AND settle_notified=0",
+        (trade_id,))
+    conn.commit()
+    return cur.rowcount == 1
+
+
+def _release_settle_notification(conn, trade_id):
+    """釋放通知領取（送出已確認失敗時），讓補發掃描稍後重試。"""
+    conn.execute(
+        'UPDATE paper_trades SET settle_notified=0 WHERE id=?',
+        (trade_id,))
+    conn.commit()
+
+
+def _notify_settlement(conn, symbol, trade, result, now, notify):
+    """領取後送出一筆結算通知；回傳是否已領取（不論送達與否）。
+
+    送出結果分三類：
+    - 成功：領取保留，不再補發。
+    - 模糊失敗（例外帶 uncertain=True，如 read timeout 後
+      Telegram 可能已處理）：領取保留、不補發——補發正是
+      2026-12-20 重複通知的成因；結算結果另可由每小時
+      紙上摘要與週檢討查得。
+    - 確認失敗（重試耗盡仍未送達）：釋放領取，下一輪掃描
+      的補發掃描會再試（48 小時窗內）。
+    訊息組裝失敗（組裝在領取之前）不領取，補發掃描會重試
+    組裝並在 log 留下 warning，不會靜默吞掉。
+    """
+    message = paper_close_message(conn, symbol, trade, result, now)
+    if not _claim_settle_notification(conn, trade['id']):
+        return False
+    try:
+        notify(message)
+    except Exception as exc:
+        if getattr(exc, 'uncertain', False):
+            LOG.warning(
+                'paper settle notify uncertain trade=%s symbol=%s; '
+                'kept claim to avoid duplicate', trade['id'], symbol)
+        else:
+            LOG.warning(
+                'paper settle notify failed trade=%s symbol=%s: %s; '
+                'will retry via sweep', trade['id'], symbol, exc)
+            _release_settle_notification(conn, trade['id'])
+    return True
+
+
+# 補發掃描只重試此時間窗內的未通知結算：結算通知是即時資訊，
+# 太舊的補發只會造成困惑；窗外的未通知結算仍可在每小時摘要
+# 與週檢討查得，不再補發。
+SETTLE_NOTIFY_SWEEP_HOURS = 48
 
 
 def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
     """結算該標的的紙上持倉；有結算時以 notify(message) 送紙上結算訊息。
 
-    回傳已結算筆數。notify 失敗不影響結算寫入（呼叫端再包一層）。
+    回傳新結算筆數。notify 失敗不影響結算寫入（呼叫端再包一層）。
+
+    通知恰好一次（2026-12-20 重複通知修復）：結算寫入帶
+    status='OPEN' 守門且只在真的完成轉換時才通知；通知前以
+    settle_notified 原子領取，同一筆結算重跑 settle 或被補發
+    掃描碰到都不會再發。送出確認失敗時釋放領取，本函式末尾
+    的補發掃描會在後續掃描重試（48 小時窗內）；送出結果
+    不確定（可能已送達）時保留領取、不補發，避免重複。
     """
     now = now or datetime.now(timezone.utc)
     rows = conn.execute(
@@ -755,6 +860,7 @@ def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
         "WHERE venue=? AND symbol=? AND status='OPEN'",
         (venue, symbol)).fetchall()
     settled = 0
+    settled_ids = set()
     for row in rows:
         trade = {'id': row[0], 'direction': row[1], 'signal_t': row[2],
                  'entry': row[3], 'stop': row[4], 'target': row[5],
@@ -765,14 +871,52 @@ def settle_paper(conn, venue, symbol, bars, now=None, notify=None):
         result = settle_position(trade, bars)
         if result is None:
             continue
-        _apply_settlement(conn, trade['id'], result, now)
+        if not _apply_settlement(conn, trade['id'], result, now):
+            # 已被其他路徑結算：不重複計數、不重複通知。
+            continue
         settled += 1
+        settled_ids.add(trade['id'])
         if notify is not None:
             try:
-                notify(paper_close_message(conn, symbol, trade, result, now))
+                _notify_settlement(conn, symbol, trade, result, now, notify)
             except Exception:
-                pass
+                LOG.warning('paper settle notify build failed trade=%s '
+                            'symbol=%s', trade['id'], symbol)
+    if notify is not None:
+        _sweep_unnotified_settlements(conn, venue, symbol, now, notify,
+                                      exclude_ids=settled_ids)
     return settled
+
+
+def _sweep_unnotified_settlements(conn, venue, symbol, now, notify,
+                                  exclude_ids=()):
+    """補發掃描：重試已結算但通知確認失敗（settle_notified=0）的結算。
+
+    只處理 SETTLE_NOTIFY_SWEEP_HOURS 窗內的結算；本輪剛結算的
+    交易排除在外（其通知剛嘗試過，下一輪掃描再補）。訊息以
+    DB 已存的結算欄位重建，累計行以補發當下狀態計算。
+    """
+    cutoff = _now_iso(now - timedelta(hours=SETTLE_NOTIFY_SWEEP_HOURS))
+    rows = conn.execute(
+        'SELECT id, direction, tier, guarantee, outcome, gross_r, net_r,'
+        'pnl_usdt FROM paper_trades '
+        "WHERE venue=? AND symbol=? AND status='CLOSED' "
+        'AND settle_notified=0 AND closed_utc>=?',
+        (venue, symbol, cutoff)).fetchall()
+    for row in rows:
+        trade_id = row[0]
+        if trade_id in exclude_ids:
+            continue
+        trade = {'id': trade_id, 'direction': row[1],
+                 'tier': row[2] or TIER_STRONG,
+                 'guarantee': bool(row[3])}
+        result = {'outcome': row[4], 'gross_r': row[5], 'net_r': row[6],
+                  'pnl_usdt': row[7]}
+        try:
+            _notify_settlement(conn, symbol, trade, result, now, notify)
+        except Exception:
+            LOG.warning('paper settle notify sweep failed trade=%s '
+                        'symbol=%s', trade_id, symbol)
 
 
 def close_paper_trade_manual(conn, trade_id, exit_price, now=None):
@@ -808,7 +952,10 @@ def close_paper_trade_manual(conn, trade_id, exit_price, now=None):
         'funding_usdt': funding_pct / 100.0 * trade['notional_usdt'],
         'funding_periods': periods,
     }
-    _apply_settlement(conn, trade_id, result, now)
+    # 手動結算由 paper_cli 在主控台回報操作者，維持不發 Telegram
+    # 結算通知的既有行為：直接標記通知已領取，補發掃描不會補發。
+    if not _apply_settlement(conn, trade_id, result, now, notified=True):
+        return None
     return result
 
 

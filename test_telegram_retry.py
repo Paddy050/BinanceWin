@@ -198,5 +198,127 @@ class TestStrongSignalNoDuplicate(unittest.TestCase):
         self.assertIn('Tracking notice delivery failed', src)
 
 
+class TestAmbiguousRetryPolicy(unittest.TestCase):
+    """2026-12-20 紙上結算通知重複修復：模糊失敗不再重試。
+
+    read timeout／連線中途重置時 Telegram 可能已處理該訊息，
+    retry_ambiguous=False（紙上結算通知）必須立即停手並以
+    uncertain=True 標記；確認未送達的失敗（connect timeout、
+    連線建立失敗、收到 5xx 回應）照舊重試 4 次。
+    """
+
+    def send_strict(self, script, kind='paper'):
+        post = ScriptedPost(script)
+        sleeps = []
+        try:
+            result = send_telegram_message(
+                'TOKEN', 'CHAT', 'hello', kind=kind, post=post,
+                sleep=sleeps.append, retry_ambiguous=False)
+            return result, post, sleeps, None
+        except TelegramDeliveryError as exc:
+            return None, post, sleeps, exc
+
+    def test_read_timeout_not_retried_when_strict(self):
+        # 2026-12-20 重複通知的成因：第一次 read timeout 時
+        # Telegram 已處理，重試送出第二份。嚴格模式必須停手。
+        with self.assertLogs('binancewin', level='WARNING') as logs:
+            _, post, sleeps, exc = self.send_strict([
+                requests.ReadTimeout('read timeout=30.0'),
+                FakeResponse(200),
+            ])
+        self.assertIsNotNone(exc)
+        self.assertTrue(exc.uncertain)
+        self.assertEqual(len(post.calls), 1)
+        self.assertEqual(sleeps, [])
+        self.assertTrue(any('Telegram delivery uncertain kind=paper'
+                            in line for line in logs.output))
+
+    def test_connection_reset_not_retried_when_strict(self):
+        with self.assertLogs('binancewin', level='WARNING'):
+            _, post, _, exc = self.send_strict([
+                requests.ConnectionError('Connection reset by peer'),
+                FakeResponse(200),
+            ])
+        self.assertTrue(exc.uncertain)
+        self.assertEqual(len(post.calls), 1)
+
+    def test_connect_timeout_retried_when_strict(self):
+        result, post, sleeps, exc = self.send_strict([
+            requests.ConnectTimeout('connect timeout'),
+            FakeResponse(200),
+        ])
+        self.assertIsNone(exc)
+        self.assertTrue(result)
+        self.assertEqual(len(post.calls), 2)
+        self.assertEqual(sleeps, [2.0])
+
+    def test_connect_failure_retried_when_strict(self):
+        result, post, _, exc = self.send_strict([
+            requests.ConnectionError(
+                "HTTPSConnectionPool: Max retries exceeded "
+                "(Caused by NewConnectionError('Failed to establish "
+                "a new connection'))"),
+            FakeResponse(200),
+        ])
+        self.assertIsNone(exc)
+        self.assertTrue(result)
+        self.assertEqual(len(post.calls), 2)
+
+    def test_5xx_response_retried_when_strict(self):
+        result, post, _, exc = self.send_strict([
+            FakeResponse(502),
+            FakeResponse(200),
+        ])
+        self.assertIsNone(exc)
+        self.assertTrue(result)
+        self.assertEqual(len(post.calls), 2)
+
+    def test_telegram_5xx_error_code_retried_when_strict(self):
+        result, post, _, exc = self.send_strict([
+            FakeResponse(200, {'ok': False, 'error_code': 500,
+                               'description': 'Internal Server Error'}),
+            FakeResponse(200),
+        ])
+        self.assertIsNone(exc)
+        self.assertTrue(result)
+        self.assertEqual(len(post.calls), 2)
+
+    def test_unparseable_2xx_is_uncertain_when_strict(self):
+        class BadJsonResponse(FakeResponse):
+            def json(self):
+                raise ValueError('not json')
+
+        with self.assertLogs('binancewin', level='WARNING'):
+            _, post, _, exc = self.send_strict([BadJsonResponse(200),
+                                                FakeResponse(200)])
+        self.assertTrue(exc.uncertain)
+        self.assertEqual(len(post.calls), 1)
+
+    def test_confirmed_failures_exhaust_retries_not_uncertain(self):
+        with self.assertLogs('binancewin', level='WARNING'):
+            _, post, sleeps, exc = self.send_strict(
+                [requests.ConnectTimeout('connect timeout')] * 4)
+        self.assertFalse(exc.uncertain)
+        self.assertEqual(len(post.calls), 4)
+        self.assertEqual(sleeps, [2.0, 5.0, 10.0])
+
+    def test_default_policy_still_retries_ambiguous(self):
+        # 預設（retry_ambiguous=True）行為不變：read timeout 照舊重試。
+        result, post, sleeps = send([
+            requests.ReadTimeout('read timeout=30.0'),
+            FakeResponse(200),
+        ], kind='hourly')
+        self.assertTrue(result)
+        self.assertEqual(len(post.calls), 2)
+        self.assertEqual(sleeps, [2.0])
+
+    def test_worker_settle_notify_uses_strict_policy(self):
+        src = (ROOT / 'worker.py').read_text(encoding='utf-8')
+        self.assertIn("retry_ambiguous=False", src)
+        seg = src[src.find('settle_paper(_pc,venue,symbol,_bars,'):]
+        self.assertIn("kind='paper'", seg[:300])
+        self.assertIn('retry_ambiguous=False', seg[:300])
+
+
 if __name__ == '__main__':
     unittest.main()
