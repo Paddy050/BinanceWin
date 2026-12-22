@@ -31,6 +31,8 @@ import logging
 import math
 import os
 
+from early_breakout import trend_line
+
 LOG = logging.getLogger('binancewin')
 
 SIGNAL_CHART_ENABLED = os.getenv('SIGNAL_CHART_ENABLED', '1') != '0'
@@ -424,7 +426,12 @@ def build_early_breakout_caption(symbol, metrics, structure):
         f"RVOL {metrics['rvol']:.2f}×（前 96 根中位數）"
         f"｜24h 漲跌 {metrics['change_24h_pct']:+.2f}%",
         f'壓縮背景：ATR14 百分位 {atr_text}｜區間寬度 {width_text}',
-        '影子量測中：不開紙上倉、不作進場依據；累積 20 次觸發後'
+    ]
+    line = trend_line(metrics)
+    if line:
+        lines.append(line)
+    lines += [
+        '影子量測中：不開紙上倉、不作進場依據；累積 100 次觸發後'
         '以命中率與 MFE/MAE 評估是否升級。',
         '僅供研究，不自動下單。',
     ]

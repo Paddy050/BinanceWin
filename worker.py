@@ -60,20 +60,28 @@ from signal_chart import (CHART_CANDLES, CHART_TIMEFRAME,
                           structure_level)
 # 早期突破觀察（2026-12-19 使用者批准，影子量測）：築底突破
 # 初期（4h 區間突破＋RVOL>=1.8＋24h 漲幅<15%）即時發觀察
-# 通知並記錄 4h/12h/24h 結果，累積 20 次觸發後評估。不是
+# 通知並記錄 4h/12h/24h 結果，累積 100 次觸發後評估。不是
 # 進場訊號、不開紙上倉、不影響 v2／候選層門檻。
 # EARLY_BREAKOUT_ENABLED=0 時不建表、不評估、不通知。
+# 2026-12-22 使用者定案逆勢通知過濾：觸發時以 1h EMA50
+# 分組（預先登記定義），逆勢只影子記錄、不發 Telegram
+# （EARLY_BREAKOUT_FILTER_COUNTER_TREND 預設開，設 0/false
+# 恢復全部通知）；EMA50 資料不足視同順勢照常通知。
 # 見 early_breakout.py。
 from early_breakout import (EARLY_BREAKOUT_COOLDOWN_HOURS,
                             EARLY_BREAKOUT_ENABLED,
+                            EARLY_BREAKOUT_FILTER_COUNTER_TREND,
                             EARLY_BREAKOUT_RVOL_MIN,
+                            TREND_UNKNOWN,
                             build_early_breakout_message,
                             build_early_breakout_review_section,
+                            classify_trend,
                             early_breakout_cooldown_ok,
                             evaluate_early_breakout,
                             init_early_breakout,
                             open_early_breakout_symbols,
                             record_early_breakout_trigger,
+                            should_notify_early_breakout,
                             update_early_breakout_outcomes)
 
 import requests
@@ -1032,16 +1040,69 @@ def scan_once():
                                     early_breakout_cooldown_ok(
                                         _ec,symbol,
                                         _eb_metrics['trigger_ts']):
-                                _eb_notified=send_early_breakout_alert(
-                                    venue,symbol,_eb_metrics)
+                                # 趨勢分組（2026-12-22 逆勢過濾）：
+                                # 只在觸發時多抓一次 1h K 線算
+                                # EMA50（觸發稀少，不增加每輪掃描
+                                # 請求）；抓取失敗或根數不足分組為
+                                # unknown，視同順勢照常通知並在
+                                # log 標記 ema50_missing。
+                                try:
+                                    _eb_1h=candles(venue,symbol,'1h',300)
+                                    _eb_hourly=[
+                                        {'close_ms':int(b.close_ms),
+                                         'close':float(b.close)}
+                                        for b in _eb_1h.itertuples()]
+                                    _eb_class=classify_trend(
+                                        _eb_metrics['trigger_close'],
+                                        _eb_metrics['trigger_ts'],
+                                        _eb_hourly)
+                                except Exception:
+                                    _eb_class={
+                                        'trend_class':TREND_UNKNOWN,
+                                        'ema50_1h':None,
+                                        'ema50_dist_pct':None,
+                                        'ema50_bars':0}
+                                _eb_metrics.update(_eb_class)
+                                if should_notify_early_breakout(
+                                        _eb_class['trend_class'],
+                                        EARLY_BREAKOUT_FILTER_COUNTER_TREND):
+                                    if _eb_class['trend_class']==TREND_UNKNOWN:
+                                        LOG.info(
+                                            'early breakout ema50_missing '
+                                            '%s close=%s bars=%s '
+                                            'notified as trend '
+                                            '(fail-open)', symbol,
+                                            _eb_metrics['trigger_close'],
+                                            _eb_class.get('ema50_bars'))
+                                    _eb_notified=send_early_breakout_alert(
+                                        venue,symbol,_eb_metrics)
+                                else:
+                                    # 逆勢過濾：不發 Telegram，照常
+                                    # 記帳與追蹤結果（影子記錄不
+                                    # 中斷，100 次評估需要完整樣本）。
+                                    _eb_metrics['notify_suppressed']=1
+                                    _eb_notified=False
+                                    LOG.info(
+                                        'early breakout counter-trend '
+                                        'filtered （逆勢過濾，通知已抑制） '
+                                        '%s close=%s ema50=%s '
+                                        'dist_pct=%+.2f rvol=%.2f '
+                                        'notified=False '
+                                        'shadow_recorded=True',
+                                        symbol,
+                                        _eb_metrics['trigger_close'],
+                                        _eb_class['ema50_1h'],
+                                        _eb_class['ema50_dist_pct'],
+                                        _eb_metrics['rvol'])
                                 record_early_breakout_trigger(
                                     _ec,symbol,_eb_metrics,_eb_notified)
                                 stats['early_breakout']+=1
                                 LOG.info('early breakout %s close=%s '
-                                         'rvol=%.2f notified=%s',
+                                         'rvol=%.2f trend=%s notified=%s',
                                          symbol,
                                          _eb_metrics['trigger_close'],
                                          _eb_metrics['rvol'],
+                                         _eb_class['trend_class'],
                                          _eb_notified)
                 except Exception:LOG.warning('early breakout failed %s',symbol)
             if symbol not in universe:stats['successful']+=1;continue
@@ -1481,9 +1542,12 @@ def main():
             with sqlite3.connect(DB, timeout=30) as _ec:
                 init_early_breakout(_ec)
             LOG.info('early breakout observation enabled (shadow '
-                     'measurement only, RVOL>=%.1f, cooldown %sh)',
+                     'measurement only, RVOL>=%.1f, cooldown %sh, '
+                     'counter-trend filter %s)',
                      EARLY_BREAKOUT_RVOL_MIN,
-                     EARLY_BREAKOUT_COOLDOWN_HOURS)
+                     EARLY_BREAKOUT_COOLDOWN_HOURS,
+                     'on' if EARLY_BREAKOUT_FILTER_COUNTER_TREND
+                     else 'off')
         except Exception: LOG.warning('early breakout init failed; layer disabled this run')
     else:
         LOG.info('early breakout observation disabled')

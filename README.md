@@ -1,3 +1,7 @@
+## 2026-12-22 更新（早期突破逆勢通知過濾）
+
+- 早期突破觀察 40 次評估（整體命中 5/40、順勢 5/33、逆勢 0/7 且 24h 中位 MAE -20.44%）後，使用者定案「過濾逆勢通知（繼續影子記錄），順勢延長到 100 次再判」。觸發時以 1h EMA50 分組（2026-12-20 預先登記定義：觸發時刻之前最後一根已收盤 1h 的 EMA50，SMA50 種子、k=2/51；trigger_close >= EMA50 順勢、< EMA50 逆勢）：逆勢觸發照常寫入 `early_breakout_log` 並追蹤 MFE/MAE 與命中旗標，但不發 Telegram，log 印 `counter-trend filtered（逆勢過濾，通知已抑制）` 一行含標的、觸發價、EMA50、距離 %。EMA50 資料不足（已收盤 1h < 60 根或抓取失敗）視同順勢照常通知，log 標記 `ema50_missing`。`early_breakout_log` 新增 `trend_class`、`ema50_1h`、`ema50_dist_pct`、`notify_suppressed` 欄（舊 DB 自動 ALTER TABLE 補欄，舊列不回填）。週檢討影子段新增順勢／逆勢／未分類與被過濾筆數。環境變數 `EARLY_BREAKOUT_FILTER_COUNTER_TREND` 預設開啟（1/true/yes/on），設 0/false/no/off 恢復全部通知（分組仍照常記錄）。觸發條件（RVOL/24h/冷卻）、強訊號門檻、候選層、紙上層均未改。測試 370 題全過（原 354＋新增 16）。
+
 ## 2026-12-11 更新（雷達訊號即時 Telegram 通知）
 
 - 強訊號通知與追蹤佇列脫鉤：舊寫法在 `scan_once()` 用 `queue_tracking()` 的回傳值擋 Telegram，同一幣種已有 WAIT／OPEN 追蹤列時直接跳過通知，最長可擋 24 小時；現在通知只看 120 分鐘冷卻與事件封鎖，發完才寫狀態，佇列失敗不影響通知。新增純函式 `_strong_alert_due()`，第一次通知永遠不被冷卻擋住。
