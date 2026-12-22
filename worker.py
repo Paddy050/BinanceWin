@@ -5,6 +5,7 @@ import json
 import random
 import sqlite3
 import logging
+import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -83,6 +84,26 @@ from early_breakout import (EARLY_BREAKOUT_COOLDOWN_HOURS,
                             record_early_breakout_trigger,
                             should_notify_early_breakout,
                             update_early_breakout_outcomes)
+# EVAA 型軋空候選掃描（2026-12-22 使用者定案，影子量測）：
+# 每 6 小時掃描 OKX 加密永續宇宙，以 EVAA 簽名（OI／流通
+# 量比、空單擁擠、負費率、DEX 薄、無幣安現貨、低流通）
+# 評分，雙層通知（絕對警報原門檻／相對觀察 OKX 校準），
+# 快照與被通知候選 7d/14d MFE/MAE 全記錄。不是進場訊號、
+# 不開紙上倉、不影響 v2／候選層／早期突破門檻。
+# EVAA_SCREENER_ENABLED=0 時不建表、不掃描、不通知。
+# 見 evaa_screener.py。
+from evaa_screener import (EVAA_SCREENER_ABS_COOLDOWN_HOURS,
+                           EVAA_SCREENER_ABS_OI_RATIO,
+                           EVAA_SCREENER_ABS_SCORE_MIN,
+                           EVAA_SCREENER_ABS_SHORT_PCT,
+                           EVAA_SCREENER_COOLDOWN_DAYS,
+                           EVAA_SCREENER_ENABLED,
+                           EVAA_SCREENER_INITIAL_DELAY_SEC,
+                           EVAA_SCREENER_INTERVAL_HOURS,
+                           EVAA_SCREENER_REL_SCORE_MIN,
+                           MemoryCache, ScreenerDataError,
+                           build_evaa_review_section,
+                           init_evaa_screener, run_scan_cycle)
 
 import requests
 import numpy as np
@@ -649,6 +670,44 @@ def send_early_breakout_alert(venue, symbol, metrics):
     except Exception:
         LOG.warning('early breakout alert delivery failed %s', symbol)
         return False
+
+# EVAA 型軋空掃描在自己的背景執行緒跑（每輪抓取約 9 分鐘（smoke 實測），
+# 不阻塞 15 分鐘主掃描與整點心跳），沿用獨立 Session；
+# 發送邏輯（逾時／重試／log）與主路徑一致。掃描失敗只寫
+# log 跳過該輪，不發錯誤通知、不拖垮 worker。
+_EVAA_HTTP = requests.Session()
+_EVAA_HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.6'})
+
+def _evaa_notify(text):
+    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+    send_telegram_message(token, chat, text, kind='evaa_screener',
+                          post=_EVAA_HTTP.post)
+    return True
+
+def _evaa_fetch_candles(inst_id):
+    """被通知候選 MFE/MAE 追蹤用 4h 已收盤 K 線（14d=84 根，
+    一次抓滿）。回傳 dicts 供 evaa_screener.update_alert_outcomes。"""
+    df = candles('OKX', inst_id, '4h', 100)
+    return [{'open_ms': int(r.open_ms), 'high': float(r.high),
+             'low': float(r.low), 'close_ms': int(r.close_ms)}
+            for r in df.itertuples()]
+
+def _evaa_screener_loop():
+    # 首次掃描延遲讓啟動流程安定；之後每 INTERVAL 小時一輪。
+    # 每輪自開 DB 連線（sqlite 連線不跨執行緒共用）。
+    time.sleep(EVAA_SCREENER_INITIAL_DELAY_SEC)
+    cache = MemoryCache()
+    while True:
+        try:
+            with sqlite3.connect(DB, timeout=30) as _sc:
+                run_scan_cycle(_sc, _evaa_notify,
+                               fetch_candles=_evaa_fetch_candles,
+                               cache=cache, logger=LOG)
+        except ScreenerDataError as exc:
+            LOG.warning('evaa screener scan skipped: %s', exc)
+        except Exception:
+            LOG.exception('evaa screener scan failed; will retry next cycle')
+        time.sleep(EVAA_SCREENER_INTERVAL_HOURS * 3600)
 
 # radar56 在自己的執行緒跑，沿用獨立 Session，避免與主掃描共用
 # 連線池；發送邏輯（逾時／重試／log）與主路徑一致。
@@ -1551,6 +1610,24 @@ def main():
         except Exception: LOG.warning('early breakout init failed; layer disabled this run')
     else:
         LOG.info('early breakout observation disabled')
+    if EVAA_SCREENER_ENABLED:
+        # EVAA 型軋空候選掃描建表（影子量測）；失敗不拖垮
+        # worker，本層停用但掃描與其他通知照常。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _sc:
+                init_evaa_screener(_sc)
+            LOG.info('evaa screener shadow lane enabled (scan every '
+                     '%sh, absolute score>=%s or oi_ratio>%.2f or '
+                     'short>%.0f%%, relative cal>=%s, cooldown %sd)',
+                     EVAA_SCREENER_INTERVAL_HOURS,
+                     EVAA_SCREENER_ABS_SCORE_MIN,
+                     EVAA_SCREENER_ABS_OI_RATIO,
+                     EVAA_SCREENER_ABS_SHORT_PCT,
+                     EVAA_SCREENER_REL_SCORE_MIN,
+                     EVAA_SCREENER_COOLDOWN_DAYS)
+        except Exception: LOG.warning('evaa screener init failed; layer disabled this run')
+    else:
+        LOG.info('evaa screener shadow lane disabled')
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:
@@ -1578,6 +1655,14 @@ def main():
         start_radar56(DB, radar56_telegram)
     except Exception:
         LOG.exception('V5.6 optional radar failed to start; original scan continues')
+    if EVAA_SCREENER_ENABLED:
+        # 背景執行緒常駐掃描（每輪數分鐘抓取不阻塞主迴圈）；
+        # 啟動失敗只寫 log，主掃描照常。
+        try:
+            threading.Thread(target=_evaa_screener_loop, daemon=True,
+                             name='evaa-screener').start()
+        except Exception:
+            LOG.exception('evaa screener thread failed to start; main scan continues')
     LOG.info('BinanceWin V5.6 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
     last_stats = {'venue': 'WAITING', 'attempted': 0, 'successful': 0, 'candidates': 0, 'watch': 0, 'crypto_listed': 0, 'equity_matched': 0, 'equity_missing': EQUITY_SYMBOLS[:], 'equity_unverified': [], 'sent': 0, 'errors': 0, 'notes': []}
     last_error = None
@@ -1651,6 +1736,17 @@ def main():
                                     _review=_review+'\n\n'+_eb_section
                             except Exception:
                                 LOG.warning('early breakout review '
+                                            'section failed')
+                        if EVAA_SCREENER_ENABLED:
+                            # EVAA 型候選影子段：本週無掃描快照
+                            # 時回空字串，週檢討逐字不變。
+                            try:
+                                _evaa_section=(
+                                    build_evaa_review_section(_pc))
+                                if _evaa_section:
+                                    _review=_review+'\n\n'+_evaa_section
+                            except Exception:
+                                LOG.warning('evaa screener review '
                                             'section failed')
                     telegram(_review, kind='paper')
                     set_state('last_paper_review_week',_week_key)
