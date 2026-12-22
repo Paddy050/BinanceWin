@@ -916,12 +916,18 @@ def build_evaa_alert_message(candidate, tier):
         f"{_fmt_usd(candidate.get('market_cap'))}",
         f"總分：絕對 {candidate.get('score_abs')}/10｜"
         f"校準 {candidate.get('score_cal')}/10",
+        # 逐項一律「絕對得分/校準得分」；2026-12-23 修復：
+        # 舊版 OI 比以外各項校準欄誤印該項滿分（2/1/2/1/1）
+        # 而非校準得分，總分本身正確。
         f"逐項（絕對/校準）：OI比 {pts(b_abs, 'oi_ratio')}/"
         f"{pts(b_cal, 'oi_ratio')}（滿分3）｜空單 "
-        f"{pts(b_abs, 'short_crowd')}/2｜費率 {pts(b_abs, 'funding')}/1｜"
-        f"DEX薄 {pts(b_abs, 'dex_thin')}/2｜無幣安現貨 "
-        f"{pts(b_abs, 'no_binance_spot')}/1｜低流通 "
-        f"{pts(b_abs, 'low_float')}/1｜解鎖 無數據",
+        f"{pts(b_abs, 'short_crowd')}/{pts(b_cal, 'short_crowd')}｜費率 "
+        f"{pts(b_abs, 'funding')}/{pts(b_cal, 'funding')}｜"
+        f"DEX薄 {pts(b_abs, 'dex_thin')}/{pts(b_cal, 'dex_thin')}｜"
+        f"無幣安現貨 {pts(b_abs, 'no_binance_spot')}/"
+        f"{pts(b_cal, 'no_binance_spot')}｜低流通 "
+        f"{pts(b_abs, 'low_float')}/{pts(b_cal, 'low_float')}｜"
+        f"解鎖 無數據",
         f"關鍵數字：OI/流通 {_fmt(candidate.get('oi_circ_ratio'), '.3f')}"
         f"｜空單 {_fmt(candidate.get('short_pct'), '.1f', '%')}"
         f"｜費率 {_fmt(funding_pct, '+.4f', '%/8h')}"

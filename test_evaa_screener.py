@@ -404,6 +404,28 @@ class MessageAndReviewTests(unittest.TestCase):
         self.assertIn('判讀：', text)
         self.assertIn('不自動下單', text)
 
+    def test_breakdown_cal_column_shows_scores_not_max(self):
+        # 回歸（2026-12-23）：HOME 首輪絕對警報訊息逐項校準欄
+        # 誤印各項滿分（費率 0/1｜DEX薄 –/2｜無幣安現貨 0/1｜
+        # 低流通 0/1），應為校準得分。HOME 數字：OI 比 0.156、
+        # 空單 75.8%、費率 -0.0013%/8h、DEX 無數據、有幣安
+        # 現貨、流通占比 43.9% → 絕對 2／校準 4。
+        c = scored({
+            'symbol': 'HOME', 'name': 'HOME',
+            'inst_id': 'HOME-USDT-SWAP', 'price': 0.00579,
+            'market_cap': 25_900_000, 'fdv': 59_000_000,
+            'float_pct': 43.9, 'oi_circ_ratio': 0.156,
+            'short_pct': 75.8, 'funding_rate': -0.000013,
+            'dex_liquidity_usd': None, 'dex_liq_mcap_pct': None,
+            'no_binance_spot': False, 'vol_usd_24h': 20_000_000,
+        })
+        self.assertEqual((c['score_abs'], c['score_cal']), (2, 4))
+        text = es.build_evaa_alert_message(c, es.TIER_ABSOLUTE)
+        self.assertIn(
+            '逐項（絕對/校準）：OI比 0/2（滿分3）｜空單 2/2｜'
+            '費率 0/0｜DEX薄 –/–｜無幣安現貨 0/0｜低流通 0/0｜'
+            '解鎖 無數據', text)
+
     def test_interpretation_flags_low_fuel(self):
         c = trust_like()
         c['oi_circ_ratio'] = 0.01

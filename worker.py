@@ -104,6 +104,33 @@ from evaa_screener import (EVAA_SCREENER_ABS_COOLDOWN_HOURS,
                            MemoryCache, ScreenerDataError,
                            build_evaa_review_section,
                            init_evaa_screener, run_scan_cycle)
+# 蓄勢觀察＋加速異動影子通道（2026-12-23 使用者定案，
+# 影子量測）：ZEC 單根 15m +9.2% 無前兆拉升後，使用者
+# 定案兩條都建——蓄勢觀察每小時給壓縮＋OI 堆積＋空單
+# 擁擠的埋伏觀察名單（抓有前兆的蓄勢型），加速異動每
+# 5 分鐘以 5m/15m 量價異動抓拉升初期。皆非進場訊號、
+# 不開紙上倉、不影響 v2／候選層／早期突破／EVAA 門檻；
+# 各累積 40 次定案後照預先登記規則評估。
+# ACCUM_WATCH_ENABLED=0 / VELOCITY_ALERT_ENABLED=0 時
+# 各自不建表、不掃描、不通知。
+# 見 accumulation_watch.py、velocity_alert.py。
+from accumulation_watch import (ACCUM_WATCH_COOLDOWN_HOURS,
+                                ACCUM_WATCH_ENABLED,
+                                ACCUM_WATCH_INITIAL_DELAY_SEC,
+                                ACCUM_WATCH_INTERVAL_HOURS,
+                                ACCUM_WATCH_SCORE_MIN,
+                                build_accum_review_section,
+                                init_accum_watch, run_accum_cycle)
+from velocity_alert import (VELOCITY_ALERT_CHANGE_15M_MIN_PCT,
+                            VELOCITY_ALERT_CHANGE_5M_MIN_PCT,
+                            VELOCITY_ALERT_COOLDOWN_HOURS,
+                            VELOCITY_ALERT_ENABLED,
+                            VELOCITY_ALERT_INITIAL_DELAY_SEC,
+                            VELOCITY_ALERT_INTERVAL_MIN,
+                            VELOCITY_ALERT_RVOL_MIN,
+                            VELOCITY_CAP_ENABLED,
+                            build_velocity_review_section,
+                            init_velocity_alert, run_velocity_cycle)
 
 import requests
 import numpy as np
@@ -708,6 +735,69 @@ def _evaa_screener_loop():
         except Exception:
             LOG.exception('evaa screener scan failed; will retry next cycle')
         time.sleep(EVAA_SCREENER_INTERVAL_HOURS * 3600)
+
+# 蓄勢觀察與加速異動同樣在背景執行緒跑，沿用 EVAA 通道
+# 的獨立 Session 與發送邏輯；掃描失敗只寫 log 跳過該輪。
+def _accum_notify(text):
+    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+    send_telegram_message(token, chat, text, kind='accum_watch',
+                          post=_EVAA_HTTP.post)
+    return True
+
+def _accum_fetch_candles(inst_id):
+    """被通知者 24h/72h MFE/MAE 追蹤用 1h 已收盤 K 線
+    （72h=72 根，抓 100 根一次到位）。"""
+    df = candles('OKX', inst_id, '1h', 100)
+    return [{'open_ms': int(r.open_ms), 'high': float(r.high),
+             'low': float(r.low), 'close_ms': int(r.close_ms)}
+            for r in df.itertuples()]
+
+def _accum_watch_loop():
+    time.sleep(ACCUM_WATCH_INITIAL_DELAY_SEC)
+    cache = MemoryCache()
+    while True:
+        try:
+            with sqlite3.connect(DB, timeout=30) as _ac:
+                run_accum_cycle(_ac, _accum_notify,
+                                fetch_candles=_accum_fetch_candles,
+                                cache=cache, logger=LOG)
+        except ScreenerDataError as exc:
+            LOG.warning('accum watch scan skipped: %s', exc)
+        except Exception:
+            LOG.exception('accum watch scan failed; will retry next cycle')
+        time.sleep(ACCUM_WATCH_INTERVAL_HOURS * 3600)
+
+def _velocity_notify(text):
+    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+    send_telegram_message(token, chat, text, kind='velocity_alert',
+                          post=_EVAA_HTTP.post)
+    return True
+
+def _velocity_fetch_candles(inst_id):
+    """被通知觸發 4h/12h/24h MFE/MAE 追蹤用 15m 已收盤
+    K 線（24h=96 根，抓 120 根一次到位）。"""
+    df = candles('OKX', inst_id, '15m', 120)
+    return [{'open_ms': int(r.open_ms), 'high': float(r.high),
+             'low': float(r.low), 'close_ms': int(r.close_ms)}
+            for r in df.itertuples()]
+
+def _velocity_alert_loop():
+    time.sleep(VELOCITY_ALERT_INITIAL_DELAY_SEC)
+    cache = MemoryCache()
+    while True:
+        started = time.time()
+        try:
+            with sqlite3.connect(DB, timeout=30) as _vc:
+                run_velocity_cycle(_vc, _velocity_notify,
+                                   fetch_candles=_velocity_fetch_candles,
+                                   cache=cache, logger=LOG)
+        except ScreenerDataError as exc:
+            LOG.warning('velocity alert scan skipped: %s', exc)
+        except Exception:
+            LOG.exception('velocity alert scan failed; will retry next cycle')
+        # 間隔以輪次開始起算，掃描耗時不累積漂移。
+        time.sleep(max(5, VELOCITY_ALERT_INTERVAL_MIN * 60
+                       - (time.time() - started)))
 
 # radar56 在自己的執行緒跑，沿用獨立 Session，避免與主掃描共用
 # 連線池；發送邏輯（逾時／重試／log）與主路徑一致。
@@ -1628,6 +1718,36 @@ def main():
         except Exception: LOG.warning('evaa screener init failed; layer disabled this run')
     else:
         LOG.info('evaa screener shadow lane disabled')
+    if ACCUM_WATCH_ENABLED:
+        # 蓄勢觀察建表（影子量測）；失敗不拖垮 worker。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _ac:
+                init_accum_watch(_ac)
+            LOG.info('accum watch shadow lane enabled (scan every '
+                     '%sh, score>=%s, cooldown %sh)',
+                     ACCUM_WATCH_INTERVAL_HOURS,
+                     ACCUM_WATCH_SCORE_MIN,
+                     ACCUM_WATCH_COOLDOWN_HOURS)
+        except Exception: LOG.warning('accum watch init failed; layer disabled this run')
+    else:
+        LOG.info('accum watch shadow lane disabled')
+    if VELOCITY_ALERT_ENABLED:
+        # 加速異動建表（影子量測）；失敗不拖垮 worker。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _vc:
+                init_velocity_alert(_vc)
+            LOG.info('velocity alert shadow lane enabled (scan every '
+                     '%smin, 5m>=%.1f%% or 15m>=%.1f%%, RVOL>=%.1f, '
+                     'capitulation %s, cooldown %sh)',
+                     VELOCITY_ALERT_INTERVAL_MIN,
+                     VELOCITY_ALERT_CHANGE_5M_MIN_PCT,
+                     VELOCITY_ALERT_CHANGE_15M_MIN_PCT,
+                     VELOCITY_ALERT_RVOL_MIN,
+                     'on' if VELOCITY_CAP_ENABLED else 'off',
+                     VELOCITY_ALERT_COOLDOWN_HOURS)
+        except Exception: LOG.warning('velocity alert init failed; layer disabled this run')
+    else:
+        LOG.info('velocity alert shadow lane disabled')
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:
@@ -1663,6 +1783,18 @@ def main():
                              name='evaa-screener').start()
         except Exception:
             LOG.exception('evaa screener thread failed to start; main scan continues')
+    if ACCUM_WATCH_ENABLED:
+        try:
+            threading.Thread(target=_accum_watch_loop, daemon=True,
+                             name='accum-watch').start()
+        except Exception:
+            LOG.exception('accum watch thread failed to start; main scan continues')
+    if VELOCITY_ALERT_ENABLED:
+        try:
+            threading.Thread(target=_velocity_alert_loop, daemon=True,
+                             name='velocity-alert').start()
+        except Exception:
+            LOG.exception('velocity alert thread failed to start; main scan continues')
     LOG.info('BinanceWin V5.6 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
     last_stats = {'venue': 'WAITING', 'attempted': 0, 'successful': 0, 'candidates': 0, 'watch': 0, 'crypto_listed': 0, 'equity_matched': 0, 'equity_missing': EQUITY_SYMBOLS[:], 'equity_unverified': [], 'sent': 0, 'errors': 0, 'notes': []}
     last_error = None
@@ -1747,6 +1879,28 @@ def main():
                                     _review=_review+'\n\n'+_evaa_section
                             except Exception:
                                 LOG.warning('evaa screener review '
+                                            'section failed')
+                        if ACCUM_WATCH_ENABLED:
+                            # 蓄勢觀察影子段：本週無掃描快照
+                            # 時回空字串，週檢討逐字不變。
+                            try:
+                                _accum_section=(
+                                    build_accum_review_section(_pc))
+                                if _accum_section:
+                                    _review=_review+'\n\n'+_accum_section
+                            except Exception:
+                                LOG.warning('accum watch review '
+                                            'section failed')
+                        if VELOCITY_ALERT_ENABLED:
+                            # 加速異動影子段：本週無觸發時回
+                            # 空字串，週檢討逐字不變。
+                            try:
+                                _velocity_section=(
+                                    build_velocity_review_section(_pc))
+                                if _velocity_section:
+                                    _review=_review+'\n\n'+_velocity_section
+                            except Exception:
+                                LOG.warning('velocity alert review '
                                             'section failed')
                     telegram(_review, kind='paper')
                     set_state('last_paper_review_week',_week_key)
