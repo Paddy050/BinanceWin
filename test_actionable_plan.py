@@ -265,6 +265,139 @@ class IngestAndProcessTests(unittest.TestCase):
         self.assertEqual(status, 'EXPIRED')
 
 
+class StaleGuardTests(unittest.TestCase):
+    """進場過期守門（2026-12-26 LIT 案例）：推播前現價偏離
+    進場區或確認太舊，A 降 B 記 entry_stale、不推不開倉。"""
+
+    def _plan(self):
+        # LIT 案例幾何：基準 2.629、止損 2.46893（風險 6.09%）
+        return ap.build_plan('LIT', '偏多', 2.629, 2.46893)
+
+    def test_fresh_in_zone_ok(self):
+        g = ap.stale_guard(self._plan(), 2.625, T0, T0 + 5 * 60 * 1000)
+        self.assertTrue(g['ok'])
+        self.assertIsNone(g['reason_code'])
+        self.assertEqual(g['beyond_zone_pct'], 0.0)
+
+    def test_spike_above_zone_stale(self):
+        # 衝高 2.7067：超出進場區上緣約 +2.95% > 1.5% 門檻
+        g = ap.stale_guard(self._plan(), 2.7067, T0,
+                           T0 + 5 * 60 * 1000)
+        self.assertFalse(g['ok'])
+        self.assertEqual(g['reason_code'], 'entry_stale')
+        self.assertEqual(g['detail'], 'price_deviation')
+        self.assertGreater(g['beyond_zone_pct'], 1.5)
+
+    def test_half_r_threshold_binds_small_risk(self):
+        plan = ap.build_plan('WLD', '偏多', 100.0, 98.0)  # 風險 2%
+        # 門檻 = min(1.5, 1.0) = 1.0；偏離邊緣 1.2% 即過期
+        g = ap.stale_guard(plan, 101.2, T0, T0)
+        self.assertFalse(g['ok'])
+        self.assertAlmostEqual(g['threshold_pct'], 1.0)
+
+    def test_old_confirm_stale_even_in_zone(self):
+        g = ap.stale_guard(self._plan(), 2.625, T0,
+                           T0 + 21 * 60 * 1000)
+        self.assertFalse(g['ok'])
+        self.assertEqual(g['detail'], 'confirm_age')
+
+    def test_price_unavailable_fail_closed(self):
+        g = ap.stale_guard(self._plan(), None, T0, T0)
+        self.assertFalse(g['ok'])
+        self.assertEqual(g['detail'], 'price_unavailable')
+
+    def test_message_shows_times_and_live_price(self):
+        plan = self._plan()
+        plan.update({'trigger_ts': T0, 'confirm_ts': T0 + CANDLE_MS,
+                     'live_price': 2.625, 'deviation_pct': -0.15})
+        text = ap.build_plan_message(
+            plan, 5, ['capitulation', 'velocity'], '回踩不破觸發區')
+        self.assertIn('觸發 ', text)
+        self.assertIn('推播現價 2.625', text)
+        self.assertIn('距基準 -0.15%', text)
+
+
+class StaleGuardProcessTests(unittest.TestCase):
+    def setUp(self):
+        IngestAndProcessTests.setUp(self)
+
+    _wld_capitulation = IngestAndProcessTests._wld_capitulation
+    _wld_accumulation = IngestAndProcessTests._wld_accumulation
+    def test_price_deviation_downgrades_a_to_b(self):
+        self._wld_capitulation()
+        self._wld_accumulation()
+        ap.ingest_triggers(self.conn, now_ms=T0 + 1000)
+        notified = []
+        summary = ap.process_pending(
+            self.conn,
+            fetch_bars=lambda inst: bars([(0.2590, 0.2600, 0.2550)]),
+            notify_plan=lambda t, p, pend: notified.append(t) or True,
+            fetch_price=lambda inst: 0.2590 * 1.03,
+            now_ms=T0 + CANDLE_MS)
+        self.assertEqual(summary['confirmed_a'], [])
+        self.assertIn('WLD', summary['suppressed_stale'])
+        self.assertEqual(notified, [])
+        row = self.conn.execute(
+            'SELECT grade,reason_code,notified,paper_trade_id '
+            'FROM actionable_plans ORDER BY id LIMIT 1').fetchone()
+        self.assertEqual(row, ('B', 'entry_stale', 0, None))
+        self.assertEqual(self.conn.execute(
+            'SELECT COUNT(*) FROM paper_trades').fetchone()[0], 0)
+        self.assertIn('entry_stale', ap.b_digest_line(
+            self.conn, now_ms=T0 + CANDLE_MS))
+
+    def test_late_ingested_old_confirm_downgrades(self):
+        # 觸發 2 小時前、確認根早已收盤，現在才攝取處理：
+        # 基準價回溯，守門以 confirm_age 降 B。
+        self._wld_capitulation()
+        self._wld_accumulation()
+        late = T0 + 2 * 3600 * 1000
+        ap.ingest_triggers(self.conn, now_ms=late)
+        notified = []
+        summary = ap.process_pending(
+            self.conn,
+            fetch_bars=lambda inst: bars([(0.2590, 0.2600, 0.2550)]),
+            notify_plan=lambda t, p, pend: notified.append(t) or True,
+            fetch_price=lambda inst: 0.2590,
+            now_ms=late)
+        self.assertEqual(summary['confirmed_a'], [])
+        self.assertIn('WLD', summary['suppressed_stale'])
+        self.assertEqual(notified, [])
+
+    def test_fresh_a_still_notifies_with_live_price(self):
+        self._wld_capitulation()
+        self._wld_accumulation()
+        ap.ingest_triggers(self.conn, now_ms=T0 + 1000)
+        notified = []
+        summary = ap.process_pending(
+            self.conn,
+            fetch_bars=lambda inst: bars([(0.2590, 0.2600, 0.2550)]),
+            notify_plan=lambda t, p, pend: notified.append(t) or True,
+            fetch_price=lambda inst: 0.2595,
+            now_ms=T0 + CANDLE_MS)
+        self.assertEqual(summary['confirmed_a'], ['WLD'])
+        self.assertIn('推播現價', notified[0])
+        row = self.conn.execute(
+            "SELECT reason_code,live_price FROM actionable_plans "
+            "WHERE grade='A'").fetchone()
+        self.assertEqual(row, (None, 0.2595))
+
+    def test_existing_db_columns_migrated(self):
+        conn = sqlite3.connect(':memory:')
+        conn.execute(
+            'CREATE TABLE actionable_plans (id INTEGER PRIMARY KEY,'
+            'symbol TEXT,inst_id TEXT,direction TEXT,grade TEXT,'
+            'score REAL,channels TEXT,entry REAL,entry_zone_low REAL,'
+            'entry_zone_high REAL,stop REAL,tp1 REAL,tp2 REAL,'
+            'risk_pct REAL,confirm_ts INTEGER,notified INTEGER,'
+            'paper_trade_id INTEGER,created_at INTEGER)')
+        ap.init_actionable_plan(conn)
+        cols = {r[1] for r in conn.execute(
+            'PRAGMA table_info(actionable_plans)')}
+        self.assertTrue({'reason_code', 'live_price',
+                         'deviation_pct', 'trigger_ts'} <= cols)
+
+
 class PaperTierTests(unittest.TestCase):
     def setUp(self):
         self.conn = sqlite3.connect(':memory:')

@@ -67,6 +67,17 @@ ACTIONABLE_A_SCORE_MIN = _env_float('ACTIONABLE_A_SCORE_MIN', 4.0)
 ACTIONABLE_A_COOLDOWN_H = _env_float('ACTIONABLE_A_COOLDOWN_H', 12.0)
 # 輪詢間隔（分鐘）。
 ACTIONABLE_INTERVAL_MIN = _env_float('ACTIONABLE_INTERVAL_MIN', 5.0)
+# 進場過期守門（2026-12-26 LIT 案例後預先登記）：A 級推播前
+# 檢查確認新鮮度與現價偏離，不過即降 B 級、記 entry_stale，
+# 不推播、不開紙上倉（保樣本乾淨，不重算進場區）。
+# 確認年齡上限（分鐘）：確認 K 收盤＋輪詢 5 分鐘的正常延遲
+# 內；超過代表至少多過一整根 15m 未處理，基準價已回溯。
+ACTIONABLE_CONFIRM_MAX_AGE_MIN = _env_float(
+    'ACTIONABLE_CONFIRM_MAX_AGE_MIN', 20.0)
+# 現價偏離進場區邊緣上限（%）；實際門檻取此值與 0.5R
+# （risk_pct/2）的較小者，漂移吃掉半個 R 即不可執行。
+ACTIONABLE_STALE_MAX_DEV_PCT = _env_float(
+    'ACTIONABLE_STALE_MAX_DEV_PCT', 1.5)
 # 計畫倉位公式範例風險（USDT），與紙上層每筆風險對齊
 # （紙上帳戶 10,000 × 0.25% = 25）。
 ACTIONABLE_EXAMPLE_RISK_USDT = _env_float(
@@ -152,9 +163,16 @@ CREATE TABLE IF NOT EXISTS actionable_plans (
     confirm_ts INTEGER NOT NULL,
     notified INTEGER NOT NULL DEFAULT 0,
     paper_trade_id INTEGER,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    reason_code TEXT,
+    live_price REAL,
+    deviation_pct REAL,
+    trigger_ts INTEGER
 )
 """
+_PLANS_NEW_COLUMNS = (
+    ('reason_code', 'TEXT'), ('live_price', 'REAL'),
+    ('deviation_pct', 'REAL'), ('trigger_ts', 'INTEGER'))
 
 
 def init_actionable_plan(conn):
@@ -167,6 +185,13 @@ def init_actionable_plan(conn):
                  'ON actionable_pending(status, symbol)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_actionable_plans_sym '
                  'ON actionable_plans(symbol, confirm_ts)')
+    # 既有 DB 補欄（entry_stale 記錄），新 DB 已含、自動跳過。
+    cols = {r[1] for r in conn.execute(
+        'PRAGMA table_info(actionable_plans)')}
+    for name, decl in _PLANS_NEW_COLUMNS:
+        if name not in cols:
+            conn.execute(
+                f'ALTER TABLE actionable_plans ADD COLUMN {name} {decl}')
     conn.commit()
 
 
@@ -394,6 +419,63 @@ def plan_stop_for(pending, confirm_close):
     return close * (1 - 0.02 * sign)
 
 
+def stale_guard(plan, live_price, confirm_ts, now_ms,
+                max_age_min=None, max_dev_pct=None):
+    """A 級推播前進場過期檢查（純函式，預先登記規則）。
+
+    回傳 dict：ok／reason_code（entry_stale 或 None）／detail
+    （confirm_age｜price_deviation｜price_unavailable）／
+    deviation_pct（現價距基準 entry 的帶號 %，缺值 None）／
+    beyond_zone_pct（超出進場區邊緣的 %，區內 0）／age_min。
+    判定：確認年齡 > max_age_min，或現價超出進場區邊緣 >
+    min(max_dev_pct, 0.5*risk_pct)，或現價不可得（無法驗證
+    可執行性，fail-closed）→ 不 ok，呼叫端降 B 級不推播。
+    """
+    if max_age_min is None:
+        max_age_min = ACTIONABLE_CONFIRM_MAX_AGE_MIN
+    if max_dev_pct is None:
+        max_dev_pct = ACTIONABLE_STALE_MAX_DEV_PCT
+    age_min = (now_ms - int(confirm_ts)) / 60000.0
+    price = _finite(live_price)
+    entry = _finite(plan.get('entry'))
+    deviation = None
+    beyond = None
+    if price is not None and price > 0 and entry:
+        deviation = (price / entry - 1.0) * 100.0
+        low = _finite(plan.get('entry_zone_low')) or entry
+        high = _finite(plan.get('entry_zone_high')) or entry
+        if price > high:
+            beyond = (price / high - 1.0) * 100.0
+        elif price < low:
+            beyond = (1.0 - price / low) * 100.0
+        else:
+            beyond = 0.0
+    risk_pct = _finite(plan.get('risk_pct')) or 0.0
+    threshold = min(max_dev_pct, 0.5 * risk_pct) \
+        if risk_pct > 0 else max_dev_pct
+    detail = None
+    if age_min > max_age_min:
+        detail = 'confirm_age'
+    elif price is None or price <= 0:
+        detail = 'price_unavailable'
+    elif beyond is not None and beyond > threshold:
+        detail = 'price_deviation'
+    return {'ok': detail is None,
+            'reason_code': None if detail is None else 'entry_stale',
+            'detail': detail, 'deviation_pct': deviation,
+            'beyond_zone_pct': beyond, 'age_min': age_min,
+            'threshold_pct': threshold, 'live_price': price}
+
+
+def _fmt_ts_taipei(ts_ms):
+    try:
+        return time.strftime(
+            '%m-%d %H:%M',
+            time.gmtime(int(ts_ms) / 1000.0 + 8 * 3600))
+    except (TypeError, ValueError, OverflowError):
+        return '—'
+
+
 def build_plan_message(plan, score, channels, confirm_reason):
     """A 級推播文字：附完整計畫，明示影子驗證非指令。"""
     chan_text = '＋'.join(CHANNEL_ZH.get(c, c) for c in channels)
@@ -402,6 +484,11 @@ def build_plan_message(plan, score, channels, confirm_reason):
         f"{plan['symbol']}｜{plan['direction']}｜共振 {chan_text}"
         f"｜評分 {score:.0f}",
         f'確認：{confirm_reason}',
+        f"觸發 {_fmt_ts_taipei(plan.get('trigger_ts'))}｜"
+        f"確認 {_fmt_ts_taipei(plan.get('confirm_ts'))}｜"
+        f"推播現價 {fmt_price(plan.get('live_price'))}"
+        + (f"（距基準 {plan['deviation_pct']:+.2f}%）"
+           if plan.get('deviation_pct') is not None else ''),
         f"進場區 {fmt_price(plan['entry_zone_low'])}–"
         f"{fmt_price(plan['entry_zone_high'])}"
         f"（基準 {fmt_price(plan['entry'])}）",
@@ -569,10 +656,12 @@ def a_cooldown_ok(conn, symbol, now_ms):
 
 # --- 待確認處理 -------------------------------------------------------------
 def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
-                    paper_open=None, logger=None):
+                    paper_open=None, logger=None, fetch_price=None):
     """處理待確認池：抓 15m K 線→確認判定→共振評分→分級。
 
     fetch_bars(inst_id) 回傳已收盤 15m K 線 dict 列表。
+    fetch_price(inst_id) 回傳推播前即時價（A 級守門用；
+    未提供時以最新一根已收盤 15m 收盤價代理）。
     notify_plan(text, plan, pending) 回傳是否送達（A 級才呼叫；
     worker 負責附倉位框圖與 fallback）。
     paper_open(conn, plan, pending) 回傳 paper_trade_id 或 None
@@ -582,7 +671,8 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
     if now_ms is None:
         now_ms = int(time.time() * 1000)
     summary = {'confirmed_a': [], 'confirmed_b': [], 'expired': [],
-               'invalidated': [], 'waiting': 0, 'suppressed_cooldown': []}
+               'invalidated': [], 'waiting': 0, 'suppressed_cooldown': [],
+               'suppressed_stale': []}
     rows = conn.execute(
         "SELECT id,event_id,channel,symbol,inst_id,direction,"
         "trigger_ts,trigger_price,ref_level,ref_low,ema50 "
@@ -659,19 +749,58 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
         plan.update({'grade': grade, 'score': score,
                      'channels': channels, 'inst_id': inst_id,
                      'confirm_ts': result['confirm_ts'],
+                     'trigger_ts': int(trigger_ts),
                      'confirm_reason': result['reason']})
+        # 進場過期守門：A 級候選推播前驗證確認新鮮度與現價
+        # 偏離；不過降 B 級記 entry_stale，不推播、不開紙上
+        # 倉、不消耗冷卻（notified=0）。不重算進場區，保紙上
+        # 結算與推播計畫一致、樣本乾淨。
+        guard = None
+        if grade == 'A':
+            live_price = None
+            if fetch_price is not None:
+                try:
+                    live_price = fetch_price(inst_id)
+                except Exception:
+                    live_price = None
+                    if logger:
+                        logger.warning(
+                            'actionable fetch price failed %s', symbol)
+            elif bars:
+                live_price = max(bars, key=lambda b: b['close_ms'])['close']
+            guard = stale_guard(plan, live_price,
+                                result['confirm_ts'], now_ms)
+            plan.update({'live_price': guard['live_price'],
+                         'deviation_pct': guard['deviation_pct'],
+                         'reason_code': guard['reason_code']})
+            if not guard['ok']:
+                grade = 'B'
+                plan['grade'] = 'B'
+                summary['suppressed_stale'].append(symbol)
+                if logger:
+                    logger.info(
+                        'actionable A suppressed entry_stale %s '
+                        'detail=%s age_min=%.1f deviation_pct=%s '
+                        'beyond_zone_pct=%s threshold_pct=%.2f',
+                        symbol, guard['detail'], guard['age_min'],
+                        guard['deviation_pct'],
+                        guard['beyond_zone_pct'],
+                        guard['threshold_pct'])
         cur = conn.execute(
             'INSERT INTO actionable_plans '
             '(symbol,inst_id,direction,grade,score,channels,entry,'
             'entry_zone_low,entry_zone_high,stop,tp1,tp2,risk_pct,'
-            'confirm_ts,notified,paper_trade_id,created_at) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'confirm_ts,notified,paper_trade_id,created_at,'
+            'reason_code,live_price,deviation_pct,trigger_ts) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (symbol, inst_id, direction, grade, score,
              ','.join(channels), plan['entry'],
              plan['entry_zone_low'], plan['entry_zone_high'],
              plan['stop'], plan['tp1'], plan['tp2'],
              plan['risk_pct'], int(result['confirm_ts']), 0, None,
-             int(now_ms)))
+             int(now_ms), plan.get('reason_code'),
+             plan.get('live_price'), plan.get('deviation_pct'),
+             int(trigger_ts)))
         plan_id = cur.lastrowid
         plan['id'] = plan_id
         conn.execute(
@@ -745,14 +874,15 @@ def _default_paper_open(conn, plan, pending):
 
 
 def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
-                         now_ms=None, logger=None):
+                         now_ms=None, logger=None, fetch_price=None):
     """一輪：攝取觸發→處理待確認。回傳 summary。"""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
     ingested = ingest_triggers(conn, now_ms=now_ms)
     summary = process_pending(conn, fetch_bars,
                               notify_plan=notify_plan,
-                              now_ms=now_ms, logger=logger)
+                              now_ms=now_ms, logger=logger,
+                              fetch_price=fetch_price)
     summary['ingested'] = ingested
     if logger and (ingested or summary['confirmed_a']
                    or summary['confirmed_b'] or summary['expired']
@@ -774,7 +904,7 @@ def b_digest_line(conn, now_ms=None, hours=1):
             now_ms = int(time.time() * 1000)
         since = int(now_ms - hours * 3600 * 1000)
         rows = conn.execute(
-            "SELECT symbol,score FROM actionable_plans "
+            "SELECT symbol,score,reason_code FROM actionable_plans "
             "WHERE grade='B' AND confirm_ts>=? ORDER BY confirm_ts",
             (since,)).fetchall()
         pending = conn.execute(
@@ -782,8 +912,10 @@ def b_digest_line(conn, now_ms=None, hours=1):
             "WHERE status='PENDING'").fetchone()[0]
         if not rows and not pending:
             return ''
-        parts = [f'{s}({score:.0f}分)' if score is not None else s
-                 for s, score in rows]
+        parts = [(f'{s}({score:.0f}分'
+                  + (',entry_stale' if rc == 'entry_stale' else '')
+                  + ')') if score is not None else s
+                 for s, score, rc in rows]
         line = '🎯 可操作計畫（影子）：'
         line += ('近1h B級確認 ' + ('、'.join(parts) if parts else '無'))
         line += f'｜待確認 {pending}'

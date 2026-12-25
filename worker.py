@@ -843,6 +843,10 @@ def _actionable_fetch_bars(inst_id):
              'low': float(r.low), 'close': float(r.close)}
             for r in df.itertuples()]
 
+def _actionable_fetch_price(inst_id):
+    """A 級推播前即時價（OKX ticker），供進場過期守門。"""
+    return live_price('OKX', inst_id)
+
 def _actionable_notify_plan(text, plan, pending):
     """A 級推播：附倉位框圖（1h K 線＋Entry/SL/TP 框），
     圖表失敗 fallback 純文字；回傳是否送達。"""
@@ -887,7 +891,8 @@ def _actionable_plan_loop():
             with sqlite3.connect(DB, timeout=30) as _apc:
                 run_actionable_cycle(
                     _apc, _actionable_fetch_bars,
-                    notify_plan=_actionable_notify_plan, logger=LOG)
+                    notify_plan=_actionable_notify_plan, logger=LOG,
+                    fetch_price=_actionable_fetch_price)
         except Exception:
             LOG.exception('actionable plan cycle failed; will retry')
         time.sleep(max(30, ACTIONABLE_INTERVAL_MIN * 60
