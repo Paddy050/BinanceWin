@@ -104,7 +104,15 @@ PAPER_REVIEW_WEEKDAY = _env_int('PAPER_REVIEW_WEEKDAY', 0)
 # 標示（誠實靠標示與分開結算，不靠把標的藏起來）。
 TIER_STRONG = 'strong'
 TIER_CANDIDATE = 'candidate'
-TIER_ZH = {TIER_STRONG: '強訊號層', TIER_CANDIDATE: '候選層'}
+# 可操作計畫層（2026-12-25 使用者批准，影子驗證）：A 級計畫
+# 獨立 tier 結算，與強訊號/候選分開統計；不計入兩層合計
+# 月上限與合計單日停手（避免影子樣本污染既有判定），自身
+# 單日 -2R 與月上限 500 雙口徑獨立判定。每筆風險預設
+# 0.25%（紙上帳戶 10,000 → 25 USDT，與計畫推播範例一致）。
+TIER_ACTIONABLE = 'actionable_shadow'
+TIER_ZH = {TIER_STRONG: '強訊號層', TIER_CANDIDATE: '候選層',
+           TIER_ACTIONABLE: '可操作計畫層（影子）'}
+PAPER_ACTIONABLE_RISK_PCT = _env_float('PAPER_ACTIONABLE_RISK_PCT', 0.25)
 PAPER_CANDIDATE_RISK_PCT = _env_float('PAPER_CANDIDATE_RISK_PCT', 0.25)
 PAPER_CANDIDATE_BULL_RISK_MULT = _env_float('PAPER_CANDIDATE_BULL_RISK_MULT', 0.5)
 # 保底標的（2026-12-19 使用者批准的混合保底）：當日無候選通過
@@ -400,7 +408,8 @@ def risk_state(conn, now):
     today = _tw_date(now)
     month = _tw_month(now)
     tiers = {TIER_STRONG: _blank_tier_state(),
-             TIER_CANDIDATE: _blank_tier_state()}
+             TIER_CANDIDATE: _blank_tier_state(),
+             TIER_ACTIONABLE: _blank_tier_state()}
     last_liq_utc = None
     for _direction, net_r, pnl, closed_utc, outcome, tier in _settled_rows(conn):
         try:
@@ -440,13 +449,16 @@ def risk_state(conn, now):
     cooloff_until = None
     if last_liq_utc is not None:
         cooloff_until = last_liq_utc + timedelta(days=PAPER_LIQ_COOLOFF_DAYS)
+    # 合計口徑只含強訊號+候選兩層（與 actionable 上線前一致）；
+    # actionable_shadow 獨立記帳，不污染月上限/合計停手判定。
+    combined = [tiers[TIER_STRONG], tiers[TIER_CANDIDATE]]
     return {
-        'today_r': sum(b['today_r'] for b in tiers.values()),
-        'month_net_usdt': sum(b['month_net_usdt'] for b in tiers.values()),
+        'today_r': sum(b['today_r'] for b in combined),
+        'month_net_usdt': sum(b['month_net_usdt'] for b in combined),
         'month_gross_loss_usdt': sum(
-            b['month_gross_loss_usdt'] for b in tiers.values()),
-        'month_r': sum(b['month_r'] for b in tiers.values()),
-        'open_count': len(open_rows), 'open_by_direction': open_by_dir,
+            b['month_gross_loss_usdt'] for b in combined),
+        'month_r': sum(b['month_r'] for b in combined),
+        'open_count': sum(b['open_count'] for b in combined), 'open_by_direction': open_by_dir,
         'open_keys': open_keys, 'liq_cooloff_until': cooloff_until,
         'tiers': tiers,
     }
@@ -529,6 +541,8 @@ def effective_risk_pct(tier, bull_regime, guarantee=False):
     PAPER_CANDIDATE_BULL_RISK_MULT（預設減半）；保底標的再乘
     CANDIDATE_GUARANTEE_RISK_MULT（預設減半：一般 0.125%、
     牛市 0.0625%）。guarantee 只對候選層有意義。"""
+    if tier == TIER_ACTIONABLE:
+        return PAPER_ACTIONABLE_RISK_PCT
     if tier == TIER_CANDIDATE:
         pct = PAPER_CANDIDATE_RISK_PCT
         if bull_regime:
@@ -592,7 +606,15 @@ def plan_paper_trade(conn, venue, symbol, r, now=None, tier=TIER_STRONG,
     if state['liq_cooloff_until'] is not None and now < state['liq_cooloff_until']:
         return blocked(REASON_LIQ_COOLOFF,
                        f"until {state['liq_cooloff_until'].isoformat()}")
-    if state['month_net_usdt'] <= -PAPER_MONTHLY_CAP_USDT:
+    if tier == TIER_ACTIONABLE:
+        # 獨立月上限（自身雙口徑），不與兩層合計互擋。
+        if tier_state['month_net_usdt'] <= -PAPER_MONTHLY_CAP_USDT:
+            return blocked(REASON_MONTHLY_CAP_NET,
+                           f"actionable net {tier_state['month_net_usdt']:.2f}")
+        if tier_state['month_gross_loss_usdt'] >= PAPER_MONTHLY_CAP_USDT:
+            return blocked(REASON_MONTHLY_CAP_GROSS,
+                           f"actionable gross {tier_state['month_gross_loss_usdt']:.2f}")
+    elif state['month_net_usdt'] <= -PAPER_MONTHLY_CAP_USDT:
         _set_risk_state(conn, f"monthly_cap_trigger_{_tw_month(now)}",
                         REASON_MONTHLY_CAP_NET, now)
         return blocked(REASON_MONTHLY_CAP_NET,
@@ -602,7 +624,8 @@ def plan_paper_trade(conn, venue, symbol, r, now=None, tier=TIER_STRONG,
                         REASON_MONTHLY_CAP_GROSS, now)
         return blocked(REASON_MONTHLY_CAP_GROSS,
                        f"gross {state['month_gross_loss_usdt']:.2f}")
-    if state['today_r'] <= PAPER_COMBINED_DAILY_STOP_R:
+    if tier != TIER_ACTIONABLE and \
+            state['today_r'] <= PAPER_COMBINED_DAILY_STOP_R:
         return blocked(REASON_DAILY_STOP_COMBINED,
                        f"combined today_r {state['today_r']:.3f}")
     if tier_state['today_r'] <= PAPER_DAILY_STOP_R:
@@ -1126,7 +1149,7 @@ def build_weekly_review(conn, now=None, days=7):
     rows = conn.execute(
         'SELECT net_r, gross_r, pnl_usdt, expected_r, outcome, closed_utc,'
         ' tier FROM paper_trades WHERE status=\'CLOSED\'').fetchall()
-    weeks = {TIER_STRONG: [], TIER_CANDIDATE: []}
+    weeks = {TIER_STRONG: [], TIER_CANDIDATE: [], TIER_ACTIONABLE: []}
     for net_r, gross_r, pnl, expected_r, outcome, closed_utc, tier in rows:
         try:
             closed = datetime.fromisoformat(closed_utc)
@@ -1147,6 +1170,9 @@ def build_weekly_review(conn, now=None, days=7):
         block_counts = {}
         opened = 0
         for action, reason, created, tier in attempts:
+            if tier_filter is None and \
+                    (tier or TIER_STRONG) == TIER_ACTIONABLE:
+                continue  # 合計段不含影子計畫層
             if tier_filter is not None and \
                     (tier or TIER_STRONG) != tier_filter:
                 continue
@@ -1180,6 +1206,22 @@ def build_weekly_review(conn, now=None, days=7):
             f"{TIER_ZH[tier]}本月：淨 {tier_state['month_net_usdt']:+,.0f} "
             f"USDT／毛虧 {tier_state['month_gross_loss_usdt']:,.0f} USDT"
             f"｜持倉 {tier_state['open_count']} 筆")
+    # 可操作計畫層（影子）分開呈現：只有曾有結算/開倉/阻擋
+    # 紀錄時才顯示，無紀錄時週檢討與上線前逐字一致。
+    _act_opened, _act_veto, _act_blocks = _attempt_counts(TIER_ACTIONABLE)
+    if weeks[TIER_ACTIONABLE] or _act_opened or _act_blocks:
+        lines.extend(_review_section(
+            f'【{TIER_ZH[TIER_ACTIONABLE]}】', weeks[TIER_ACTIONABLE],
+            _act_opened, _act_veto, _act_blocks))
+        _act_state = state['tiers'][TIER_ACTIONABLE]
+        lines.append(
+            f"{TIER_ZH[TIER_ACTIONABLE]}本月：淨 "
+            f"{_act_state['month_net_usdt']:+,.0f} USDT／毛虧 "
+            f"{_act_state['month_gross_loss_usdt']:,.0f} USDT"
+            f"｜持倉 {_act_state['open_count']} 筆")
+        lines.append(
+            '預先登記評估：累積 40 筆結算，平均淨 R>0 且勝率>=40% '
+            '討論升級；平均淨 R<-0.30 討論停用；未滿不下結論。')
     # 保底標的分開統計（供 100 筆結算再驗證與自動停用判定對照）：
     # 只有曾開過保底紙上倉時才顯示，保底未啟用過的檢討與上線前一致。
     try:

@@ -123,6 +123,21 @@ from accumulation_watch import (ACCUM_WATCH_COOLDOWN_HOURS,
                                 ACCUM_WATCH_SCORE_MIN,
                                 build_accum_review_section,
                                 init_accum_watch, run_accum_cycle)
+# 可操作計畫層（2026-12-25 使用者批准，影子驗證）：輪詢四條
+# 影子通道觸發表，確認（下一根已收盤 15m）＋共振達門檻才
+# A 級即時推播附完整計畫與倉位框圖，計畫進紙上獨立 tier
+# 結算；B 級只記錄＋每小時摘要一行。不改既有通道通知。
+# ACTIONABLE_PLAN_ENABLED=0 時不建表、不輪詢。見
+# actionable_plan.py。
+from actionable_plan import (ACTIONABLE_A_COOLDOWN_H,
+                             ACTIONABLE_A_SCORE_MIN,
+                             ACTIONABLE_CONFIRM_BARS,
+                             ACTIONABLE_INTERVAL_MIN,
+                             ACTIONABLE_PLAN_ENABLED,
+                             b_digest_line,
+                             build_actionable_review_section,
+                             init_actionable_plan,
+                             run_actionable_cycle)
 from velocity_alert import (VELOCITY_ALERT_CHANGE_15M_MIN_PCT,
                             VELOCITY_ALERT_CHANGE_5M_MIN_PCT,
                             VELOCITY_ALERT_COOLDOWN_HOURS,
@@ -803,6 +818,61 @@ def _velocity_alert_loop():
             LOG.exception('velocity alert scan failed; will retry next cycle')
         # 間隔以輪次開始起算，掃描耗時不累積漂移。
         time.sleep(max(5, VELOCITY_ALERT_INTERVAL_MIN * 60
+                       - (time.time() - started)))
+
+def _actionable_fetch_bars(inst_id):
+    """待確認判定用已收盤 15m K 線（OKX，抓 30 根涵蓋確認窗）。"""
+    df = candles('OKX', inst_id, '15m', 30)
+    return [{'open_ms': int(r.open_ms), 'close_ms': int(r.close_ms),
+             'open': float(r.open), 'high': float(r.high),
+             'low': float(r.low), 'close': float(r.close)}
+            for r in df.itertuples()]
+
+def _actionable_notify_plan(text, plan, pending):
+    """A 級推播：附倉位框圖（1h K 線＋Entry/SL/TP 框），
+    圖表失敗 fallback 純文字；回傳是否送達。"""
+    if SIGNAL_CHART_ENABLED:
+        try:
+            df = candles('OKX', plan['inst_id'], CHART_TIMEFRAME,
+                         CHART_CANDLES)
+            structure = analyze_structure(df)
+            targets = staged_targets(plan['entry'], plan['stop'],
+                                     plan['direction'])
+            photo = render_chart_png(
+                df, plan['symbol'], plan['direction'], plan['entry'],
+                plan['stop'], targets, structure, 'ACTIONABLE A (SHADOW)')
+            short = '\n'.join(text.split('\n')[:6])
+            cap, followup = _chart_caption_split(text, short)
+            telegram_photo(photo, cap, kind='actionable_plan')
+            if followup:
+                try:
+                    telegram(followup, kind='actionable_plan')
+                except Exception:
+                    LOG.warning('actionable caption followup failed %s',
+                                plan['symbol'])
+            return True
+        except Exception:
+            LOG.warning('actionable chart failed, fallback to text %s',
+                        plan['symbol'])
+    try:
+        telegram(text, kind='actionable_plan')
+        return True
+    except Exception:
+        LOG.warning('actionable A delivery failed %s', plan['symbol'])
+        return False
+
+def _actionable_plan_loop():
+    time.sleep(60)
+    while True:
+        started = time.time()
+        try:
+            with sqlite3.connect(DB, timeout=30) as _apc:
+                run_actionable_cycle(
+                    _apc, _actionable_fetch_bars,
+                    notify_plan=_actionable_notify_plan, logger=LOG)
+        except Exception:
+            LOG.exception('actionable plan cycle failed; will retry')
+        time.sleep(max(30, ACTIONABLE_INTERVAL_MIN * 60
                        - (time.time() - started)))
 
 # radar56 在自己的執行緒跑，沿用獨立 Session，避免與主掃描共用
@@ -1554,6 +1624,13 @@ def status_message(stats,last_error=None):
                     _pc, include_candidate=DAILY_CANDIDATE_ENABLED)
         except Exception:_paper_line=''
         if _paper_line:message+='\n'+_paper_line
+    if ACTIONABLE_PLAN_ENABLED:
+        # B 級摘要一行（無資料回空字串，狀態訊息逐字不變）。
+        try:
+            with sqlite3.connect(DB,timeout=30) as _apc:
+                _b_line=b_digest_line(_apc)
+        except Exception:_b_line=''
+        if _b_line:message+='\n'+_b_line
     return message+'\n僅供研究，不自動下單。'
 
 def send_hourly_status(stats,last_error=None):
@@ -1754,6 +1831,19 @@ def main():
         except Exception: LOG.warning('velocity alert init failed; layer disabled this run')
     else:
         LOG.info('velocity alert shadow lane disabled')
+    if ACTIONABLE_PLAN_ENABLED:
+        # 可操作計畫層建表（影子驗證）；失敗不拖垮 worker。
+        try:
+            with sqlite3.connect(DB, timeout=30) as _apc:
+                init_actionable_plan(_apc)
+            LOG.info('actionable plan shadow layer enabled '
+                     '(confirm %s bars, A score>=%.0f, cooldown %sh, '
+                     'poll every %smin)',
+                     ACTIONABLE_CONFIRM_BARS, ACTIONABLE_A_SCORE_MIN,
+                     ACTIONABLE_A_COOLDOWN_H, ACTIONABLE_INTERVAL_MIN)
+        except Exception: LOG.warning('actionable plan init failed; layer disabled this run')
+    else:
+        LOG.info('actionable plan shadow layer disabled')
     # 一次性合併：init 之後、健康檢查之前執行，讓 startup health
     # 反映合併後筆數。失敗不拖垮 worker（模組內已處理，這裡再包一層）。
     try:
@@ -1801,6 +1891,12 @@ def main():
                              name='velocity-alert').start()
         except Exception:
             LOG.exception('velocity alert thread failed to start; main scan continues')
+    if ACTIONABLE_PLAN_ENABLED:
+        try:
+            threading.Thread(target=_actionable_plan_loop, daemon=True,
+                             name='actionable-plan').start()
+        except Exception:
+            LOG.exception('actionable plan thread failed to start; main scan continues')
     LOG.info('BinanceWin V5.6 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
     last_stats = {'venue': 'WAITING', 'attempted': 0, 'successful': 0, 'candidates': 0, 'watch': 0, 'crypto_listed': 0, 'equity_matched': 0, 'equity_missing': EQUITY_SYMBOLS[:], 'equity_unverified': [], 'sent': 0, 'errors': 0, 'notes': []}
     last_error = None
@@ -1907,6 +2003,15 @@ def main():
                                     _review=_review+'\n\n'+_velocity_section
                             except Exception:
                                 LOG.warning('velocity alert review '
+                                            'section failed')
+                        if ACTIONABLE_PLAN_ENABLED:
+                            try:
+                                _ap_section=(
+                                    build_actionable_review_section(_pc))
+                                if _ap_section:
+                                    _review=_review+'\n\n'+_ap_section
+                            except Exception:
+                                LOG.warning('actionable review '
                                             'section failed')
                     telegram(_review, kind='paper')
                     set_state('last_paper_review_week',_week_key)
