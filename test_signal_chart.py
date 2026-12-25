@@ -184,6 +184,83 @@ class CaptionTests(unittest.TestCase):
         self.assertGreater(len(png), 10000)
 
 
+class RefZoneTests(unittest.TestCase):
+    """影子量測參考區（2026-12-25）：+5%/-3% 區帶數值、
+    REF 標籤、caption 說明、Y 軸不壓扁。"""
+
+    def test_measure_ref_zones_values(self):
+        z = sc.measure_ref_zones(763.26, breakout_level=762.44,
+                                 ema50=766.5)
+        self.assertAlmostEqual(z['target'], 763.26 * 1.05)
+        self.assertAlmostEqual(z['invalidation'], 763.26 * 0.97)
+        self.assertEqual(z['breakout'], 762.44)
+        self.assertEqual(z['ema50'], 766.5)
+        self.assertIsNone(sc.measure_ref_zones(None))
+        self.assertIsNone(sc.measure_ref_zones(0))
+
+    def test_render_ref_zones_labels_and_ylim(self):
+        from unittest import mock
+        import matplotlib.axes
+        closes = zigzag([820, 750, 780, 756, 763.26], per=16)
+        rows = make_candles(closes, spread=1.0)
+        st = sc.analyze_structure(rows)
+        texts, spans, ylims = [], [], []
+        orig_text = matplotlib.axes.Axes.text
+        orig_span = matplotlib.axes.Axes.axhspan
+        orig_ylim = matplotlib.axes.Axes.set_ylim
+
+        def cap_text(self, x, y, s, *a, **k):
+            texts.append(s)
+            return orig_text(self, x, y, s, *a, **k)
+
+        def cap_span(self, ymin, ymax, *a, **k):
+            spans.append((ymin, ymax))
+            return orig_span(self, ymin, ymax, *a, **k)
+
+        def cap_ylim(self, *a, **k):
+            if len(a) == 2:
+                ylims.append(a)
+            return orig_ylim(self, *a, **k)
+
+        with mock.patch.object(matplotlib.axes.Axes, 'text',
+                               cap_text), \
+                mock.patch.object(matplotlib.axes.Axes, 'axhspan',
+                                  cap_span), \
+                mock.patch.object(matplotlib.axes.Axes, 'set_ylim',
+                                  cap_ylim):
+            png = sc.render_chart_png(
+                rows, 'MU-USDT-SWAP', '做多', 763.26, None, [], st,
+                'EARLY BREAKOUT',
+                ref_zones=sc.measure_ref_zones(
+                    763.26, breakout_level=762.44, ema50=766.5))
+        self.assertTrue(png.startswith(b'\x89PNG'))
+        joined = ' '.join(texts)
+        for needle in ('REF target +5%', '801.42', 'REF invalid -3%',
+                       '740.36', 'Breakout 762.44', 'EMA50 766.50'):
+            self.assertIn(needle, joined)
+        self.assertIn((763.26, 763.26 * 1.05), spans)
+        self.assertIn((763.26 * 0.97, 763.26), spans)
+        # Y 軸涵蓋區帶但擴張有上限（K 線範圍 749–821，軸高
+        # 不超過 target、軸低不低於 invalidation 太多）。
+        self.assertTrue(ylims)
+        lo, hi = ylims[-1]
+        self.assertLessEqual(hi, 821 + 5)
+        self.assertGreaterEqual(lo, 763.26 * 0.97 - 5)
+        self.assertLess(hi - lo, (821 - 749) * 1.8)
+
+    def test_early_breakout_caption_ref_line(self):
+        closes = zigzag([100, 90, 100, 94, 103], per=8)
+        st = sc.analyze_structure(make_candles(closes))
+        metrics = {'trigger_close': 763.26, 'breakout_level': 762.44,
+                   'dist_above_base_low_pct': 0.85, 'rvol': 2.12,
+                   'change_24h_pct': -0.64, 'atr_pctile': 0.43,
+                   'base_width_pct': 0.73}
+        cap = sc.build_early_breakout_caption('MU-USDT-SWAP',
+                                              metrics, st)
+        self.assertIn('量測參考區', cap)
+        self.assertIn('非止盈／止損指令', cap)
+
+
 class DirectionVocabularyTests(unittest.TestCase):
     """方向詞彙正規化：worker 傳「偏多／偏空」與圖表層
     「做多／做空」必須得到相同結果（2026-12-19 修復：

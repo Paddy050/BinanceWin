@@ -56,8 +56,9 @@ from signal_chart import (CHART_CANDLES, CHART_TIMEFRAME,
                           SIGNAL_CHART_ENABLED, analyze_structure,
                           build_candidate_caption,
                           build_early_breakout_caption,
-                          build_strong_caption, narrative_line,
-                          render_chart_png, staged_targets,
+                          build_strong_caption, measure_ref_zones,
+                          narrative_line, render_chart_png,
+                          staged_targets,
                           structure_level)
 # 早期突破觀察（2026-12-19 使用者批准，影子量測）：築底突破
 # 初期（4h 區間突破＋RVOL>=1.8＋24h 漲幅<15%）即時發觀察
@@ -676,9 +677,13 @@ def send_early_breakout_alert(venue, symbol, metrics):
             structure = analyze_structure(df)
             caption = build_early_breakout_caption(symbol, metrics,
                                                    structure)
-            photo = render_chart_png(df, symbol, '做多',
-                                     metrics['trigger_close'], None, [],
-                                     structure, 'EARLY BREAKOUT')
+            photo = render_chart_png(
+                df, symbol, '做多', metrics['trigger_close'], None, [],
+                structure, 'EARLY BREAKOUT',
+                ref_zones=measure_ref_zones(
+                    metrics['trigger_close'],
+                    breakout_level=metrics.get('breakout_level'),
+                    ema50=metrics.get('ema50_1h')))
             short = '\n'.join(caption.split('\n')[:2])
             cap, followup = _chart_caption_split(caption, short)
             telegram_photo(photo, cap, kind='early_breakout')

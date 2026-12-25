@@ -430,6 +430,8 @@ def build_early_breakout_caption(symbol, metrics, structure):
     line = trend_line(metrics)
     if line:
         lines.append(line)
+    lines.append('圖中綠／紅區為量測參考區（+5% 命中線／-3% 失效線，'
+                 '標示 REF），非止盈／止損指令。')
     lines += [
         '影子量測中：不開紙上倉、不作進場依據；累積 100 次觸發後'
         '以命中率與 MFE/MAE 評估是否升級。',
@@ -438,8 +440,30 @@ def build_early_breakout_caption(symbol, metrics, structure):
     return '\n'.join(lines)
 
 
+def measure_ref_zones(entry, breakout_level=None, ema50=None,
+                      target_pct=5.0, invalid_pct=3.0):
+    """影子量測參考區（2026-12-25 使用者要求圖示更完善）。
+
+    早期突破量測定義：觸發後先到 +5% 為命中、先到 -3% 為
+    失效。回傳 target／invalidation 價位與 breakout／ema50
+    標線值；entry 無效回 None。僅供圖表標示（REF），不是
+    止盈／止損指令，本層不開倉。
+    """
+    e = _finite(entry)
+    if e is None or e <= 0:
+        return None
+    return {
+        'target': e * (1.0 + target_pct / 100.0),
+        'target_pct': target_pct,
+        'invalidation': e * (1.0 - invalid_pct / 100.0),
+        'invalid_pct': invalid_pct,
+        'breakout': _finite(breakout_level),
+        'ema50': _finite(ema50),
+    }
+
+
 def render_chart_png(candles, symbol, direction, entry, stop, targets,
-                     structure, tier_label):
+                     structure, tier_label, ref_zones=None):
     """繪製 1h K 線圖回傳 PNG bytes（1200×675）。
 
     元素：K 線、EMA20/50、趨勢線（最後兩波段低／高點連線並
@@ -503,6 +527,31 @@ def render_chart_png(candles, symbol, direction, entry, stop, targets,
         ax.axhspan(zone['low'], zone['high'], color='#ef5350',
                    alpha=0.13, zorder=1)
 
+    # 影子量測參考區（REF）：綠帶 entry→+5% 命中線、紅帶
+    # -3% 失效線→entry、突破位虛線。Y 軸涵蓋區帶但擴張
+    # 上限為 K 線範圍的 35%/側，避免 K 線被壓扁；區帶超出
+    # 軸範圍時在軸內截斷，標籤貼軸緣並標示實際數值。
+    ref_label_ys = {}
+    entry_v0 = _finite(entry)
+    if ref_zones and entry_v0:
+        candle_lo, candle_hi = min(lows), max(highs)
+        span = max(candle_hi - candle_lo, entry_v0 * 0.01)
+        y_lo = min(candle_lo,
+                   max(ref_zones['invalidation'],
+                       candle_lo - 0.35 * span))
+        y_hi = max(candle_hi,
+                   min(ref_zones['target'], candle_hi + 0.35 * span))
+        pad = 0.03 * (y_hi - y_lo)
+        ax.set_ylim(y_lo - pad, y_hi + pad)
+        ax.axhspan(entry_v0, ref_zones['target'], color='#2e7d32',
+                   alpha=0.10, zorder=1)
+        ax.axhspan(ref_zones['invalidation'], entry_v0,
+                   color='#c62828', alpha=0.10, zorder=1)
+        ref_label_ys['target'] = min(ref_zones['target'],
+                                     y_hi + pad * 0.4)
+        ref_label_ys['invalidation'] = max(ref_zones['invalidation'],
+                                           y_lo - pad * 0.4)
+
     def hline(price, color, text, style='--'):
         if price is None:
             return
@@ -517,6 +566,36 @@ def render_chart_png(candles, symbol, direction, entry, stop, targets,
     hline(_finite(stop), '#c62828', 'SL')
     for lbl, price, _r in targets or []:
         hline(price, '#2e7d32', lbl)
+    if ref_zones and entry_v0:
+        def ref_label(price, y, color, text, style='--'):
+            ax.axhline(price, color=color, linewidth=1.0,
+                       linestyle=style, zorder=5)
+            ax.text(n - 0.5, y, f' {text} {fmt_price(price)}',
+                    color='white', fontsize=8, va='center', ha='left',
+                    bbox=dict(boxstyle='round,pad=0.25',
+                              facecolor=color, edgecolor='none'),
+                    zorder=6)
+        ref_label(ref_zones['target'], ref_label_ys['target'],
+                  '#2e7d32',
+                  f"REF target +{ref_zones['target_pct']:.0f}%")
+        ref_label(ref_zones['invalidation'],
+                  ref_label_ys['invalidation'], '#c62828',
+                  f"REF invalid -{ref_zones['invalid_pct']:.0f}%")
+        if ref_zones.get('breakout'):
+            # 標籤下移避開 Entry 標籤（突破位與觸發收盤通常很近）。
+            ref_label(ref_zones['breakout'],
+                      ref_zones['breakout'] - entry_v0 * 0.006,
+                      '#6a1b9a', 'Breakout', style=':')
+        ema50_v = ref_zones.get('ema50')
+        if ema50_v is None:
+            tail = [v for v in ema50 if v is not None]
+            ema50_v = tail[-1] if tail else None
+        if ema50_v:
+            ax.text(n - 0.5, ema50_v, f' EMA50 {fmt_price(ema50_v)}',
+                    color='white', fontsize=8, va='center', ha='left',
+                    bbox=dict(boxstyle='round,pad=0.25',
+                              facecolor='#7e57c2', edgecolor='none'),
+                    zorder=6)
     last = closes[-1]
     entry_v = _finite(entry)
     # 現價與進場價幾乎重合時只留 Entry 標籤，避免兩標籤疊字。
