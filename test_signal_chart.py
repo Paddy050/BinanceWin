@@ -624,3 +624,82 @@ class WorkerChartPathTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FibonacciTests(unittest.TestCase):
+    def test_up_leg_levels(self):
+        # 低點在前（idx1=90）、高點在後（idx3=110）：上行波段。
+        fib = sc.fibonacci_levels([100, 95, 105, 110, 108],
+                                  [98, 90, 100, 104, 102])
+        self.assertEqual(fib['direction'], 'up')
+        self.assertEqual((fib['swing_low'], fib['swing_high']), (90, 110))
+        rets = dict(fib['retracements'])
+        self.assertAlmostEqual(rets[0.382], 110 - 0.382 * 20)
+        self.assertAlmostEqual(rets[0.5], 100.0)
+        self.assertAlmostEqual(rets[0.618], 110 - 0.618 * 20)
+        self.assertAlmostEqual(dict(fib['extensions'])[1.272],
+                               90 + 1.272 * 20)
+
+    def test_down_leg_mirrored(self):
+        # 高點在前、低點在後：下行波段，回撤在低點上方。
+        fib = sc.fibonacci_levels([110, 105, 100, 95],
+                                  [104, 100, 95, 90])
+        self.assertEqual(fib['direction'], 'down')
+        rets = dict(fib['retracements'])
+        self.assertAlmostEqual(rets[0.5], 100.0)
+        self.assertAlmostEqual(rets[0.618], 90 + 0.618 * 20)
+        self.assertAlmostEqual(dict(fib['extensions'])[1.272],
+                               110 - 1.272 * 20)
+
+    def test_degenerate_inputs(self):
+        self.assertIsNone(sc.fibonacci_levels([], []))
+        self.assertIsNone(sc.fibonacci_levels([100, 100], [100, 100]))
+        self.assertIsNone(sc.fibonacci_levels([100], [90, 80]))
+        self.assertIsNone(sc.fibonacci_levels([None], [90]))
+
+    def test_line_nearest_and_tp_relation(self):
+        closes = zigzag([90, 110, 102], per=8)
+        st = sc.analyze_structure(make_candles(closes, spread=0.0))
+        self.assertIsNotNone(st['fibonacci'])
+        line = sc.fibonacci_line(st, 100.0,
+                                 sc.staged_targets(100, 95, '做多'))
+        self.assertIn('斐波那契', line)
+        self.assertIn('0.500 回撤位', line)
+        self.assertIn('1.272 延伸位', line)
+        self.assertIn('未驗證預測力', line)
+
+    def test_line_entry_outside_range_and_no_fib(self):
+        closes = zigzag([90, 110, 102], per=8)
+        st = sc.analyze_structure(make_candles(closes, spread=0.0))
+        # 進場在區間外仍給事實敘述（最近位階＋距離），不崩潰。
+        line = sc.fibonacci_line(st, 130.0)
+        self.assertIn('斐波那契', line)
+        self.assertEqual(sc.fibonacci_line({}, 100.0), '')
+        self.assertEqual(sc.fibonacci_line(st, None), '')
+
+    def test_render_draws_fib_labels_not_on_ref(self):
+        closes = zigzag([90, 110, 100, 108], per=10)
+        rows = make_candles(closes)
+        st = sc.analyze_structure(rows)
+        tps = sc.staged_targets(105, 100, '做多')
+        png = sc.render_chart_png(rows, 'BTC-USDT-SWAP', '做多', 105,
+                                  100, tps, st, 'STRONG')
+        self.assertTrue(png.startswith(b'\x89PNG'))
+        # REF 圖不畫 Fib（量測圖保持乾淨）也不崩潰。
+        png2 = sc.render_chart_png(
+            rows, 'MU-USDT-SWAP', '做多', 105, None, [], st,
+            'EARLY BREAKOUT',
+            ref_zones=sc.measure_ref_zones(105, 104, 106))
+        self.assertTrue(png2.startswith(b'\x89PNG'))
+
+    def test_caption_includes_fib_line(self):
+        closes = zigzag([90, 110, 100, 108], per=10)
+        st = sc.analyze_structure(make_candles(closes))
+        tps = sc.staged_targets(105, 100, '做多')
+        r = {'direction': '做多', 'score': 90, 'lo': 104.0, 'hi': 106.0,
+             'price': 105.0, 'stop': 100.0, 'target': 115.0,
+             'adx': 30.0, 'volume': 2.0, 'oi': 0.02,
+             'funding': 0.0001, 'retest': False, 'v2': {}}
+        cap = sc.build_strong_caption('BTC-USDT-SWAP', r, st, tps)
+        self.assertIn('斐波那契', cap)
+        self.assertIn('不影響計畫數字', cap)

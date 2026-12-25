@@ -18,7 +18,14 @@ R 等風險欄位全部保留。
   出現豆腐字。matplotlib 延遲 import，停用圖表時不載入。
 
 設定（環境變數）：SIGNAL_CHART_ENABLED（預設開，"0" 停用）、
-CHART_TIMEFRAME（預設 1h）、CHART_CANDLES（預設 120）。
+CHART_TIMEFRAME（預設 1h）、CHART_CANDLES（預設 120）、
+FIBONACCI_CHART_ENABLED（預設開，"0" 只關斐波那契層）。
+
+斐波那契層（2026-12-26 使用者要求）：以圖表可見區間（預設
+120 根 1h）的波段極值計算回撤 0.382/0.5/0.618 與延伸
+1.272，畫在強訊號／候選／A 級計畫圖並附一行事實敘述。
+機械定義見 fibonacci_levels；純呈現與判讀輔助，不改變任何
+訊號門檻／進場／止損／止盈計算，未驗證預測力。
 停用時 worker 走原訊息路徑，文字逐字不變。
 
 方向詞彙：worker 的 r['direction'] 為「偏多／偏空」，本模組
@@ -48,6 +55,11 @@ STRUCTURE_LOOKBACK = 30
 ZONE_MIN_PCT = 0.003
 ZONE_ATR_MULT = 0.25
 TP_R_MULTIPLES = (1.0, 1.5, 2.0)
+FIBONACCI_CHART_ENABLED = os.getenv('FIBONACCI_CHART_ENABLED', '1') != '0'
+# 回撤位全畫；延伸只畫 1.272（1.618 多半遠在圖表 Y 軸外，
+# 畫了只會壓扁 K 線或與倉位框標籤打架，取捨見 CHANGES）。
+FIB_RETRACEMENTS = (0.382, 0.5, 0.618)
+FIB_EXTENSIONS = (1.272,)
 
 
 _LONG_DIRECTIONS = {'做多', '偏多', 'long'}
@@ -207,6 +219,7 @@ def analyze_structure(candles):
         label = '區間震盪'
 
     atr = _atr14(highs, lows, closes)
+    fib = fibonacci_levels(highs, lows)
     resistance = _zone(sh, last, atr, above=True)
     support = _zone(sl, last, atr, above=False)
     return {
@@ -216,7 +229,7 @@ def analyze_structure(candles):
         'ema_state': ema_state, 'ema_text': ema_text,
         'swing_highs': sh, 'swing_lows': sl,
         'resistance': resistance, 'support': support,
-        'atr14': atr, 'last_close': last,
+        'atr14': atr, 'last_close': last, 'fibonacci': fib,
         'ema20': ema20, 'ema50': ema50,
     }
 
@@ -290,6 +303,80 @@ def staged_targets(entry, stop, direction, struct_level=None):
     return out
 
 
+def fibonacci_levels(highs, lows):
+    """斐波那契回撤／延伸位（機械定義，2026-12-26）。
+
+    波段極值：圖表可見區間內最高 high（影線）與最低 low
+    （影線），同價取首次出現的索引。波段方向由極值先後決定：
+    低點在前、高點在後為上行波段（leg low→high），回撤位在
+    高點下方 high - ratio×range、延伸位在高點上方
+    low + ratio×range；高點在前為下行波段，鏡像計算。
+    range = high - low；高低點相同或資料不足回 None。
+
+    回傳 {'swing_high','swing_low','high_idx','low_idx',
+    'direction'（'up'/'down'）,'retracements': [(ratio, price)],
+    'extensions': [(ratio, price)]}。純計算，不參與任何訊號
+    判定；斐波那契位階未經本系統驗證預測力。
+    """
+    if not highs or not lows or len(highs) != len(lows):
+        return None
+    hs = [_finite(v) for v in highs]
+    ls = [_finite(v) for v in lows]
+    if any(v is None for v in hs + ls):
+        return None
+    high = max(hs)
+    low = min(ls)
+    if high <= low:
+        return None
+    high_idx = hs.index(high)
+    low_idx = ls.index(low)
+    rng = high - low
+    if low_idx <= high_idx:
+        direction = 'up'
+        retracements = [(r, high - r * rng) for r in FIB_RETRACEMENTS]
+        extensions = [(r, low + r * rng) for r in FIB_EXTENSIONS]
+    else:
+        direction = 'down'
+        retracements = [(r, low + r * rng) for r in FIB_RETRACEMENTS]
+        extensions = [(r, high - r * rng) for r in FIB_EXTENSIONS]
+    return {'swing_high': high, 'swing_low': low,
+            'high_idx': high_idx, 'low_idx': low_idx,
+            'direction': direction,
+            'retracements': retracements, 'extensions': extensions}
+
+
+def fibonacci_line(structure, entry, targets=None):
+    """斐波那契事實敘述一行（caption 用）；無資料回 ''。
+
+    只寫可計算事實：進場價最接近的回撤位與距離、末段 TP 與
+    1.272 延伸位的先後。不寫支撐／壓力有效性等未驗證判斷。
+    """
+    if not FIBONACCI_CHART_ENABLED:
+        return ''
+    fib = (structure or {}).get('fibonacci')
+    e = _finite(entry)
+    if not fib or e is None or e <= 0:
+        return ''
+    leg = '上行' if fib['direction'] == 'up' else '下行'
+    ratio, price = min(fib['retracements'],
+                       key=lambda rp: abs(rp[1] - e))
+    dist_pct = (e - price) / e * 100.0
+    parts = [f"斐波那契（可見區間{leg}波段 "
+             f"{fmt_price(fib['swing_low'])}→{fmt_price(fib['swing_high'])}"
+             f"）：進場距 {ratio:.3f} 回撤位 {fmt_price(price)}"
+             f"（{dist_pct:+.2f}%）"]
+    if targets and fib['extensions']:
+        tp = _finite(targets[-1][1])
+        ext_ratio, ext_price = fib['extensions'][0]
+        if tp is not None:
+            rel = '前' if abs(tp - e) < abs(ext_price - e) else '後'
+            parts.append(f"末段 TP 落在 {ext_ratio:.3f} 延伸位 "
+                         f"{fmt_price(ext_price)} 之{rel}")
+    parts.append('判讀輔助，未驗證預測力，不影響計畫數字')
+    return '；'.join(parts)
+
+
+
 def narrative_line(symbol, direction, structure):
     """結構敘述首句（確定性生成）。
 
@@ -349,6 +436,9 @@ def build_strong_caption(symbol, r, structure, targets, paper_block=''):
     lines.append(f"狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}")
     if paper_block:
         lines.append(paper_block)
+    fib_line = fibonacci_line(structure, entry, targets)
+    if fib_line:
+        lines.append(fib_line)
     lines.append('圖中綠框為 Entry→TP 末段、紅框為 Entry→SL；'
                  '分段止盈為參考分批點，紙上結算以原 2R 目標為準')
     lines.append('僅供研究，不自動下單')
@@ -398,6 +488,9 @@ def build_candidate_caption(record, structure, targets):
                      '紙上風險已減半，與一般候選分開追蹤。')
     if info.get('bull_regime'):
         lines.append('⚠️ 牛市狀態：候選照列，紙上風險已減半')
+    fib_line = fibonacci_line(structure, entry_price, targets)
+    if fib_line:
+        lines.append(fib_line)
     lines.append('候選層歷史期望值低於強訊號層，紙上分開追蹤')
     lines.append('圖中綠框為 Entry→TP 末段、紅框為 Entry→SL；'
                  '分段止盈為參考分批點，紙上結算以原 2R 目標為準')
@@ -577,6 +670,25 @@ def render_chart_png(candles, symbol, direction, entry, stop, targets,
     if zone:
         ax.axhspan(zone['low'], zone['high'], color='#ef5350',
                    alpha=0.13, zorder=1)
+
+    # 斐波那契層（2026-12-26）：細點線＋左側小標籤，避開右側
+    # Entry/SL/TP 標籤叢；只畫落在 K 線價格範圍內的位階
+    # （延伸位常在範圍外，不為它擴張 Y 軸壓扁 K 線，caption
+    # 仍會提及）。早期突破 REF 圖不畫（量測圖保持乾淨）。
+    fib = structure.get('fibonacci') or fibonacci_levels(highs, lows)
+    if FIBONACCI_CHART_ENABLED and fib and not ref_zones:
+        candle_lo_f, candle_hi_f = min(lows), max(highs)
+        for ratio, price in (fib['retracements'] + fib['extensions']):
+            if not (candle_lo_f <= price <= candle_hi_f):
+                continue
+            ax.axhline(price, color='#8e24aa', linewidth=0.8,
+                       linestyle=(0, (2, 3)), alpha=0.65, zorder=1.2)
+            ax.text(0.2, price, f'Fib {ratio:.3f} {fmt_price(price)} ',
+                    color='#8e24aa', fontsize=7.5, va='bottom',
+                    ha='left', zorder=6,
+                    bbox=dict(boxstyle='round,pad=0.15',
+                              facecolor='white', alpha=0.7,
+                              edgecolor='none'))
 
     # 倉位框（2026-12-25 TradingView 倉位工具樣式）：框體在
     # 最後一根 K 線右側的留白區（x: n-1 → n+13.5，右緣對齊

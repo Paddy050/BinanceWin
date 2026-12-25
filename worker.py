@@ -56,7 +56,7 @@ from signal_chart import (CHART_CANDLES, CHART_TIMEFRAME,
                           SIGNAL_CHART_ENABLED, analyze_structure,
                           build_candidate_caption,
                           build_early_breakout_caption,
-                          build_strong_caption, measure_ref_zones,
+                          build_strong_caption, fibonacci_line, measure_ref_zones,
                           narrative_line, render_chart_png,
                           staged_targets,
                           structure_level)
@@ -853,6 +853,9 @@ def _actionable_notify_plan(text, plan, pending):
             structure = analyze_structure(df)
             targets = staged_targets(plan['entry'], plan['stop'],
                                      plan['direction'])
+            fib_line = fibonacci_line(structure, plan['entry'], targets)
+            if fib_line:
+                text = text + '\n' + fib_line
             photo = render_chart_png(
                 df, plan['symbol'], plan['direction'], plan['entry'],
                 plan['stop'], targets, structure, 'ACTIONABLE A (SHADOW)')
