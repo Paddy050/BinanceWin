@@ -206,16 +206,19 @@ class RefZoneTests(unittest.TestCase):
         st = sc.analyze_structure(rows)
         texts, spans, ylims = [], [], []
         orig_text = matplotlib.axes.Axes.text
-        orig_span = matplotlib.axes.Axes.axhspan
+        orig_patch = matplotlib.axes.Axes.add_patch
         orig_ylim = matplotlib.axes.Axes.set_ylim
 
         def cap_text(self, x, y, s, *a, **k):
             texts.append(s)
             return orig_text(self, x, y, s, *a, **k)
 
-        def cap_span(self, ymin, ymax, *a, **k):
-            spans.append((ymin, ymax))
-            return orig_span(self, ymin, ymax, *a, **k)
+        def cap_patch(self, patch, *a, **k):
+            # 倉位框 Rectangle（寬 14.5）記錄 (y0, y1)
+            if getattr(patch, 'get_width', lambda: None)() == 14.5:
+                spans.append((patch.get_y(),
+                              patch.get_y() + patch.get_height()))
+            return orig_patch(self, patch, *a, **k)
 
         def cap_ylim(self, *a, **k):
             if len(a) == 2:
@@ -224,8 +227,8 @@ class RefZoneTests(unittest.TestCase):
 
         with mock.patch.object(matplotlib.axes.Axes, 'text',
                                cap_text), \
-                mock.patch.object(matplotlib.axes.Axes, 'axhspan',
-                                  cap_span), \
+                mock.patch.object(matplotlib.axes.Axes, 'add_patch',
+                                  cap_patch), \
                 mock.patch.object(matplotlib.axes.Axes, 'set_ylim',
                                   cap_ylim):
             png = sc.render_chart_png(
@@ -259,6 +262,87 @@ class RefZoneTests(unittest.TestCase):
                                               metrics, st)
         self.assertIn('量測參考區', cap)
         self.assertIn('非止盈／止損指令', cap)
+
+
+class PositionBoxTests(unittest.TestCase):
+    """倉位框樣式（2026-12-25）：框座標、R/% 計算、多空方向、
+    REF 框不標 R、render 標籤。"""
+
+    def test_long_boxes(self):
+        targets = sc.staged_targets(100, 97, '做多')
+        b = sc.position_boxes(100, 97, targets, '做多')
+        self.assertEqual((b['profit']['y0'], b['profit']['y1']),
+                         (100, 106))
+        self.assertAlmostEqual(b['profit']['r'], 2.0)
+        self.assertAlmostEqual(b['profit']['pct'], 6.0)
+        self.assertEqual((b['loss']['y0'], b['loss']['y1']), (97, 100))
+        self.assertAlmostEqual(b['loss']['r'], -1.0)
+        self.assertAlmostEqual(b['loss']['pct'], -3.0)
+
+    def test_short_boxes_mirrored(self):
+        targets = sc.staged_targets(100, 103, '做空')
+        b = sc.position_boxes(100, 103, targets, '偏空')
+        self.assertEqual((b['profit']['y0'], b['profit']['y1']),
+                         (94, 100))
+        self.assertAlmostEqual(b['profit']['pct'], 6.0)
+        self.assertEqual((b['loss']['y0'], b['loss']['y1']), (100, 103))
+        self.assertAlmostEqual(b['loss']['pct'], -3.0)
+
+    def test_capped_target_and_invalid(self):
+        # 結構封頂 1.2R：末段即封頂價，框不外推。
+        targets = sc.staged_targets(100, 97, '做多', struct_level=103.6)
+        b = sc.position_boxes(100, 97, targets, '做多')
+        self.assertAlmostEqual(b['profit']['y1'], 103.6)
+        self.assertAlmostEqual(b['profit']['r'], 1.2)
+        self.assertIsNone(sc.position_boxes(100, 100, targets, '做多'))
+        self.assertIsNone(sc.position_boxes(100, 97, [], '做多'))
+        self.assertIsNone(sc.position_boxes(None, 97, targets, '做多'))
+
+    def test_ref_boxes_no_r(self):
+        z = sc.measure_ref_zones(763.26, breakout_level=762.44)
+        b = sc.ref_position_boxes(763.26, z)
+        self.assertAlmostEqual(b['profit']['y1'], 763.26 * 1.05)
+        self.assertAlmostEqual(b['loss']['y0'], 763.26 * 0.97)
+        self.assertNotIn('r', b['profit'])
+        self.assertIsNone(sc.ref_position_boxes(763.26, None))
+
+    def test_render_strong_box_labels(self):
+        from unittest import mock
+        import matplotlib.axes
+        closes = zigzag([90, 100, 94, 103, 98, 105], per=14)
+        rows = make_candles(closes, spread=0.6)
+        st = sc.analyze_structure(rows)
+        targets = sc.staged_targets(105, 101.85, '做多')
+        texts, boxes = [], []
+        orig_text = matplotlib.axes.Axes.text
+        orig_patch = matplotlib.axes.Axes.add_patch
+
+        def cap_text(self, x, y, s, *a, **k):
+            texts.append(s)
+            return orig_text(self, x, y, s, *a, **k)
+
+        def cap_patch(self, patch, *a, **k):
+            if getattr(patch, 'get_width', lambda: None)() == 14.5:
+                boxes.append((patch.get_y(),
+                              patch.get_y() + patch.get_height()))
+            return orig_patch(self, patch, *a, **k)
+
+        with mock.patch.object(matplotlib.axes.Axes, 'text',
+                               cap_text), \
+                mock.patch.object(matplotlib.axes.Axes, 'add_patch',
+                                  cap_patch):
+            png = sc.render_chart_png(rows, 'BTC-USDT-SWAP', '偏多',
+                                      105, 101.85, targets, st,
+                                      'STRONG')
+        self.assertTrue(png.startswith(b'\x89PNG'))
+        joined = ' '.join(texts)
+        for needle in ('Entry 105.00', 'SL 101.85', 'TP1', 'TP3',
+                       '+2.0R (+6.0%)', '-1.0R (-3.0%)'):
+            self.assertIn(needle, joined)
+        self.assertIn((105, 111.3), [(round(a, 4), round(b, 4))
+                                      for a, b in boxes])
+        self.assertIn((101.85, 105), [(round(a, 4), round(b, 4))
+                                       for a, b in boxes])
 
 
 class DirectionVocabularyTests(unittest.TestCase):

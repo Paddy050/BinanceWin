@@ -349,7 +349,8 @@ def build_strong_caption(symbol, r, structure, targets, paper_block=''):
     lines.append(f"狀態：等待進場｜回踩 {'是' if r['retest'] else '否'}")
     if paper_block:
         lines.append(paper_block)
-    lines.append('分段止盈為參考分批點，紙上結算以原 2R 目標為準')
+    lines.append('圖中綠框為 Entry→TP 末段、紅框為 Entry→SL；'
+                 '分段止盈為參考分批點，紙上結算以原 2R 目標為準')
     lines.append('僅供研究，不自動下單')
     return '\n'.join(lines)
 
@@ -398,7 +399,8 @@ def build_candidate_caption(record, structure, targets):
     if info.get('bull_regime'):
         lines.append('⚠️ 牛市狀態：候選照列，紙上風險已減半')
     lines.append('候選層歷史期望值低於強訊號層，紙上分開追蹤')
-    lines.append('分段止盈為參考分批點，紙上結算以原 2R 目標為準')
+    lines.append('圖中綠框為 Entry→TP 末段、紅框為 Entry→SL；'
+                 '分段止盈為參考分批點，紙上結算以原 2R 目標為準')
     lines.append('僅供研究，不自動下單')
     return '\n'.join(lines)
 
@@ -459,6 +461,55 @@ def measure_ref_zones(entry, breakout_level=None, ema50=None,
         'invalid_pct': invalid_pct,
         'breakout': _finite(breakout_level),
         'ema50': _finite(ema50),
+    }
+
+
+def position_boxes(entry, stop, targets, direction):
+    """倉位框座標（2026-12-25 使用者批准 TradingView 倉位工具
+    樣式）：獲利框 Entry→分段止盈末段（通常 TP3=2R，結構封頂
+    時為封頂後末段）、虧損框 Entry→SL。
+
+    回傳 {'profit': {...}, 'loss': {...}}，各含 y0/y1（下/上緣）、
+    r（帶號 R 倍數）、pct（帶號漲跌幅 %，獲利為正）。目標價
+    一律用本模組 staged_targets 的數字，不外推。entry/stop/
+    targets 無效回 None。
+    """
+    e = _finite(entry)
+    s = _finite(stop)
+    if e is None or s is None or e <= 0 or e == s or not targets:
+        return None
+    lbl, tp, r_mult = targets[-1]
+    tp = _finite(tp)
+    if tp is None or tp == e:
+        return None
+    sign = 1.0 if is_long(direction) else -1.0
+    return {
+        'profit': {'y0': min(e, tp), 'y1': max(e, tp),
+                   'price': tp, 'label': lbl, 'entry': e,
+                   'r': abs(_finite(r_mult) or 0.0),
+                   'pct': sign * (tp - e) / e * 100.0},
+        'loss': {'y0': min(e, s), 'y1': max(e, s),
+                 'price': s, 'label': 'SL', 'entry': e, 'r': -1.0,
+                 'pct': sign * (s - e) / e * 100.0},
+    }
+
+
+def ref_position_boxes(entry, ref_zones):
+    """早期突破 REF 倉位框：綠框 Entry→+5% 命中線、紅框
+    -3% 失效線→Entry。pct 為量測門檻本身；不標 R（非交易
+    計畫，避免誤讀為盈虧比）。無效回 None。"""
+    e = _finite(entry)
+    if e is None or e <= 0 or not ref_zones:
+        return None
+    t = _finite(ref_zones.get('target'))
+    inv = _finite(ref_zones.get('invalidation'))
+    if t is None or inv is None:
+        return None
+    return {
+        'profit': {'y0': e, 'y1': t, 'price': t, 'entry': e,
+                   'pct': _finite(ref_zones.get('target_pct')) or 5.0},
+        'loss': {'y0': inv, 'y1': e, 'price': inv, 'entry': e,
+                 'pct': -(_finite(ref_zones.get('invalid_pct')) or 3.0)},
     }
 
 
@@ -527,30 +578,52 @@ def render_chart_png(candles, symbol, direction, entry, stop, targets,
         ax.axhspan(zone['low'], zone['high'], color='#ef5350',
                    alpha=0.13, zorder=1)
 
-    # 影子量測參考區（REF）：綠帶 entry→+5% 命中線、紅帶
-    # -3% 失效線→entry、突破位虛線。Y 軸涵蓋區帶但擴張
-    # 上限為 K 線範圍的 35%/側，避免 K 線被壓扁；區帶超出
-    # 軸範圍時在軸內截斷，標籤貼軸緣並標示實際數值。
+    # 倉位框（2026-12-25 TradingView 倉位工具樣式）：框體在
+    # 最後一根 K 線右側的留白區（x: n-1 → n+13.5，右緣對齊
+    # 圖表右側），半透明不遮 K 線。強訊號/候選：綠框
+    # Entry→TP 末段、紅框 Entry→SL，框內標 R 與 %；早期突破：
+    # REF 綠/紅框（+5%/-3% 量測門檻，只標 % 不標 R）。
+    # Y 軸涵蓋框體但擴張上限為 K 線範圍 35%/側（REF）或
+    # 60%/側（交易計畫），避免 K 線被壓扁；超出軸範圍的框
+    # 在軸內截斷，右軸標籤貼軸緣並標示實際數值。
     ref_label_ys = {}
     entry_v0 = _finite(entry)
-    if ref_zones and entry_v0:
+    boxes = (ref_position_boxes(entry, ref_zones) if ref_zones
+             else position_boxes(entry, stop, targets, direction))
+    if boxes and entry_v0:
         candle_lo, candle_hi = min(lows), max(highs)
         span = max(candle_hi - candle_lo, entry_v0 * 0.01)
-        y_lo = min(candle_lo,
-                   max(ref_zones['invalidation'],
-                       candle_lo - 0.35 * span))
-        y_hi = max(candle_hi,
-                   min(ref_zones['target'], candle_hi + 0.35 * span))
+        cap = 0.35 if ref_zones else 0.60
+        box_lo = min(boxes['profit']['y0'], boxes['loss']['y0'])
+        box_hi = max(boxes['profit']['y1'], boxes['loss']['y1'])
+        y_lo = min(candle_lo, max(box_lo, candle_lo - cap * span))
+        y_hi = max(candle_hi, min(box_hi, candle_hi + cap * span))
         pad = 0.03 * (y_hi - y_lo)
         ax.set_ylim(y_lo - pad, y_hi + pad)
-        ax.axhspan(entry_v0, ref_zones['target'], color='#2e7d32',
-                   alpha=0.10, zorder=1)
-        ax.axhspan(ref_zones['invalidation'], entry_v0,
-                   color='#c62828', alpha=0.10, zorder=1)
-        ref_label_ys['target'] = min(ref_zones['target'],
-                                     y_hi + pad * 0.4)
-        ref_label_ys['invalidation'] = max(ref_zones['invalidation'],
-                                           y_lo - pad * 0.4)
+        for key, color in (('profit', '#2e7d32'), ('loss', '#c62828')):
+            b = boxes[key]
+            ax.add_patch(Rectangle(
+                (n - 1, b['y0']), 14.5, b['y1'] - b['y0'],
+                facecolor=color, alpha=0.18, edgecolor=color,
+                linewidth=1.0, zorder=1.5))
+            if 'r' in b:
+                txt = f"{b['r']:+.1f}R ({b['pct']:+.1f}%)"
+            else:
+                txt = f"{b['pct']:+.1f}%"
+            # 文字靠 Entry 側 30% 處：框中央正好是 TP1(1R)/
+            # 中段標籤位置，會被右軸標籤遮住。
+            ty = b['entry'] + 0.30 * (b['price'] - b['entry'])
+            ax.text(n + 6.25, ty, txt,
+                    color=color, fontsize=9, fontweight='bold',
+                    va='center', ha='center', zorder=6,
+                    bbox=dict(boxstyle='round,pad=0.2',
+                              facecolor='white', alpha=0.75,
+                              edgecolor='none'))
+        if ref_zones:
+            ref_label_ys['target'] = min(ref_zones['target'],
+                                         y_hi + pad * 0.4)
+            ref_label_ys['invalidation'] = max(
+                ref_zones['invalidation'], y_lo - pad * 0.4)
 
     def hline(price, color, text, style='--'):
         if price is None:
