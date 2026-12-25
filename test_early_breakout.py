@@ -591,7 +591,7 @@ class ScanIntegrationTests(unittest.TestCase):
 
     def _run_scan(self, enabled, fresh=True, hourly_close=0.20,
                   filter_counter=None, hourly_fail=False,
-                  hourly_bars=100):
+                  hourly_bars=100, shadow_notify=True):
         import time as _time
 
         import pandas as pd
@@ -662,7 +662,15 @@ class ScanIntegrationTests(unittest.TestCase):
             if enabled:
                 with sqlite3.connect(db, timeout=30) as conn:
                     eb.init_early_breakout(conn)
-            stats = w.scan_once()
+            # 降噪（2026-12-25）：影子推播預設關，本整合測試
+            # 預設明示開啟以驗證推播路徑；shadow_notify=False
+            # 驗證降噪時只記帳不推播。
+            import os as _os
+            from unittest import mock as _mock
+            _env = {'SHADOW_NOTIFY_EARLY_BREAKOUT':
+                    '1' if shadow_notify else '0'}
+            with _mock.patch.dict(_os.environ, _env):
+                stats = w.scan_once()
             eb_rows = []
             if enabled:
                 with sqlite3.connect(db, timeout=30) as conn:

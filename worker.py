@@ -138,6 +138,12 @@ from actionable_plan import (ACTIONABLE_A_COOLDOWN_H,
                              build_actionable_review_section,
                              init_actionable_plan,
                              run_actionable_cycle)
+# 影子通道降噪（2026-12-25 使用者定案）：五條影子通道觸發
+# 照常記錄／量測／冷卻，預設不即時推播；即時推播只保留
+# v2 強訊號與可操作計畫 A 級。env SHADOW_NOTIFY_<通道>=1
+# 逐通道恢復（SHADOW_NOTIFY_ALL=1 全恢復）。見 shadow_notify.py。
+from shadow_notify import (gate_shadow_notify, shadow_digest_line,
+                           shadow_notify_enabled, shadow_notify_status)
 from velocity_alert import (VELOCITY_ALERT_CHANGE_15M_MIN_PCT,
                             VELOCITY_ALERT_CHANGE_5M_MIN_PCT,
                             VELOCITY_ALERT_COOLDOWN_HOURS,
@@ -727,10 +733,12 @@ _EVAA_HTTP = requests.Session()
 _EVAA_HTTP.headers.update({'User-Agent': 'BinanceWinResearch/5.6'})
 
 def _evaa_notify(text):
-    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
-    send_telegram_message(token, chat, text, kind='evaa_screener',
-                          post=_EVAA_HTTP.post)
-    return True
+    def _send(t):
+        token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+        send_telegram_message(token, chat, t, kind='evaa_screener',
+                              post=_EVAA_HTTP.post)
+        return True
+    return gate_shadow_notify('evaa', _send, text, logger=LOG)
 
 def _evaa_fetch_candles(inst_id):
     """被通知候選 MFE/MAE 追蹤用 4h 已收盤 K 線（14d=84 根，
@@ -760,10 +768,12 @@ def _evaa_screener_loop():
 # 蓄勢觀察與加速異動同樣在背景執行緒跑，沿用 EVAA 通道
 # 的獨立 Session 與發送邏輯；掃描失敗只寫 log 跳過該輪。
 def _accum_notify(text):
-    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
-    send_telegram_message(token, chat, text, kind='accum_watch',
-                          post=_EVAA_HTTP.post)
-    return True
+    def _send(t):
+        token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+        send_telegram_message(token, chat, t, kind='accum_watch',
+                              post=_EVAA_HTTP.post)
+        return True
+    return gate_shadow_notify('accum', _send, text, logger=LOG)
 
 def _accum_fetch_candles(inst_id):
     """被通知者 24h/72h MFE/MAE 追蹤用 1h 已收盤 K 線
@@ -789,10 +799,15 @@ def _accum_watch_loop():
         time.sleep(ACCUM_WATCH_INTERVAL_HOURS * 3600)
 
 def _velocity_notify(text):
-    token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
-    send_telegram_message(token, chat, text, kind='velocity_alert',
-                          post=_EVAA_HTTP.post)
-    return True
+    # 加速異動與放量殺盤竭盡共用本回呼，以訊息標題分通道
+    # （竭盡訊息以 🩸 開頭，見 velocity_alert 訊息建構）。
+    channel = 'capitulation' if text.startswith('🩸') else 'velocity'
+    def _send(t):
+        token, chat = os.getenv('TELEGRAM_BOT_TOKEN'), os.getenv('TELEGRAM_CHAT_ID')
+        send_telegram_message(token, chat, t, kind='velocity_alert',
+                              post=_EVAA_HTTP.post)
+        return True
+    return gate_shadow_notify(channel, _send, text, logger=LOG)
 
 def _velocity_fetch_candles(inst_id):
     """被通知觸發 4h/12h/24h MFE/MAE 追蹤用 15m 已收盤
@@ -1290,6 +1305,26 @@ def scan_once():
                                 _eb_metrics.update(_eb_class)
                                 if should_notify_early_breakout(
                                         _eb_class['trend_class'],
+                                        EARLY_BREAKOUT_FILTER_COUNTER_TREND) \
+                                        and not shadow_notify_enabled(
+                                            'early_breakout'):
+                                    # 降噪（2026-12-25）：觸發照常
+                                    # 記帳與追蹤，不即時推播；
+                                    # SHADOW_NOTIFY_EARLY_BREAKOUT=1
+                                    # 恢復。notified=0＋
+                                    # notify_suppressed=1 標記。
+                                    _eb_metrics['notify_suppressed']=1
+                                    _eb_notified=False
+                                    LOG.info(
+                                        'shadow notify suppressed '
+                                        'channel=early_breakout %s '
+                                        'close=%s trend=%s '
+                                        'shadow_recorded=True',
+                                        symbol,
+                                        _eb_metrics['trigger_close'],
+                                        _eb_class['trend_class'])
+                                elif should_notify_early_breakout(
+                                        _eb_class['trend_class'],
                                         EARLY_BREAKOUT_FILTER_COUNTER_TREND):
                                     if _eb_class['trend_class']==TREND_UNKNOWN:
                                         LOG.info(
@@ -1631,6 +1666,13 @@ def status_message(stats,last_error=None):
                 _b_line=b_digest_line(_apc)
         except Exception:_b_line=''
         if _b_line:message+='\n'+_b_line
+    # 影子觸發統計一行（降噪後讓使用者知道系統有在跑；
+    # 本小時無觸發回空字串，狀態訊息逐字不變）。
+    try:
+        with sqlite3.connect(DB,timeout=30) as _snc:
+            _shadow_line=shadow_digest_line(_snc)
+    except Exception:_shadow_line=''
+    if _shadow_line:message+='\n'+_shadow_line
     return message+'\n僅供研究，不自動下單。'
 
 def send_hourly_status(stats,last_error=None):
@@ -1897,6 +1939,8 @@ def main():
                              name='actionable-plan').start()
         except Exception:
             LOG.exception('actionable plan thread failed to start; main scan continues')
+    LOG.info('shadow notify (instant push per shadow lane): %s',
+             shadow_notify_status())
     LOG.info('BinanceWin V5.6 started; OKX primary, BingX fallback, TOP_N=%s, equity_watch=%s', TOP_N, ','.join(EQUITY_SYMBOLS))
     last_stats = {'venue': 'WAITING', 'attempted': 0, 'successful': 0, 'candidates': 0, 'watch': 0, 'crypto_listed': 0, 'equity_matched': 0, 'equity_missing': EQUITY_SYMBOLS[:], 'equity_unverified': [], 'sent': 0, 'errors': 0, 'notes': []}
     last_error = None

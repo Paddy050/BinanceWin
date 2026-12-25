@@ -1,3 +1,11 @@
+## 2026-12-25 更新（影子通道降噪：推播只留可操作）
+
+- 使用者定案「推播上來的就是可以操作的，不然通知太多看到就想操作」：五條影子通道（早期突破、加速異動、放量殺盤竭盡、蓄勢觀察、EVAA 型軋空候選）觸發照常記錄 DB／量測／冷卻，但預設不即時推播 Telegram。即時推播只保留 v2 強訊號與可操作計畫 A 級；每日候選名單維持早上推，候選／觀察本來就只進每小時摘要。
+- env 逐通道恢復即時推播（1/true/yes/on）：`SHADOW_NOTIFY_EARLY_BREAKOUT`、`SHADOW_NOTIFY_VELOCITY`、`SHADOW_NOTIFY_CAPITULATION`、`SHADOW_NOTIFY_ACCUM`、`SHADOW_NOTIFY_EVAA`；`SHADOW_NOTIFY_ALL=1` 一次全恢復，個別開關優先。見 `shadow_notify.py`。
+- 抑制時各通道記帳與冷卻照常消耗（gate 回傳 True，`notified=1` 代表觸發已記錄、冷卻已消耗，不保證已推播；早期突破另以 `notify_suppressed=1` 標記）。可操作計畫層讀觸發表，不受影響。
+- 每小時摘要新增一行影子觸發統計（各通道本小時觸發數＋標的清單截斷，無觸發不顯示）。啟動 log 印 `shadow notify (instant push per shadow lane): early_breakout=off velocity=off capitulation=off accum=off evaa=off`。
+- 觸發條件、門檻、紙上結算、可操作計畫邏輯均未改。測試 490 題全過（原 479＋新增 11）。
+
 ## 2026-12-25 更新（可操作計畫層，影子驗證）
 
 - 使用者批准建「可操作計畫層（影子驗證）」：新增 `actionable_plan.py`，背景執行緒每 5 分鐘輪詢四條影子通道觸發表（`early_breakout_log`／`velocity_triggers`／`accum_alerts`，只攝取最近 6 小時內觸發），不改既有通道觸發／門檻／通知。觸發先進待確認池，下一根起至多 4 根已收盤 15m K 線內確認才升級：竭盡=收盤站上 EMA50 或回測低點不破形成更高低點；早期突破=回測突破位不破或收盤續創高；加速=回踩不破觸發區；蓄勢=收盤突破觸發價+0.5%（快照未存區間高點的代理門檻）。收盤跌破參考低點立即失效作廢，逾 4 根未確認逾時作廢，皆記錄。
