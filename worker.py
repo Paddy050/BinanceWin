@@ -64,10 +64,11 @@ from signal_chart import (CHART_CANDLES, CHART_TIMEFRAME,
 # 通知並記錄 4h/12h/24h 結果，累積 100 次觸發後評估。不是
 # 進場訊號、不開紙上倉、不影響 v2／候選層門檻。
 # EARLY_BREAKOUT_ENABLED=0 時不建表、不評估、不通知。
-# 2026-12-22 使用者定案逆勢通知過濾：觸發時以 1h EMA50
-# 分組（預先登記定義），逆勢只影子記錄、不發 Telegram
-# （EARLY_BREAKOUT_FILTER_COUNTER_TREND 預設開，設 0/false
-# 恢復全部通知）；EMA50 資料不足視同順勢照常通知。
+# 觸發時以 1h EMA50 分組（預先登記定義）。2026-12-25
+# 使用者定案恢復逆勢通知：EARLY_BREAKOUT_FILTER_COUNTER_TREND
+# 預設關閉，順勢／逆勢都發 Telegram（分組照常記錄）；
+# env 設 1/true 可重新開啟過濾。EMA50 資料不足視同順勢
+# 照常通知（fail-open）。
 # 見 early_breakout.py。
 from early_breakout import (EARLY_BREAKOUT_COOLDOWN_HOURS,
                             EARLY_BREAKOUT_ENABLED,

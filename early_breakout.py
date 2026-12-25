@@ -32,8 +32,11 @@ RVOL 1.97（離底僅 +4.2%），雷達 15:00 才列為觀察候選，
 K 線的 EMA50（SMA50 種子、k=2/51）為準，trigger_close
 >= EMA50 為順勢、< EMA50 為逆勢，只用已收盤 K 線。
 逆勢觸發照常寫入 early_breakout_log、照常追蹤 MFE/MAE
-與命中旗標（100 次評估需要完整樣本），但不發 Telegram
-通知，notify_suppressed=1 標記之；worker log 會印一行
+與命中旗標（完整樣本供後續評估）。2026-12-25 100 次
+評估（整體命中 22/100、順勢 8/61、逆勢 14/39）後
+使用者定案「恢復逆勢通知，關閉過濾」：過濾預設關閉，
+逆勢觸發照常發 Telegram；env 重新開啟時逆勢不發通知、
+notify_suppressed=1 標記之，worker log 印一行
 「counter-trend filtered（逆勢過濾，通知已抑制）」含
 標的、觸發價、EMA50 與距離 %，可由 log 證明過濾生效。
 EMA50 資料不足（已收盤 1h 根數 < 60 或抓取失敗）時分組
@@ -47,8 +50,8 @@ log 標記 ema50_missing。
 - EARLY_BREAKOUT_MAX_24H_PCT：24h 漲幅上限 %（預設 15.0）。
 - EARLY_BREAKOUT_COOLDOWN_HOURS：同標的冷卻小時（預設 12）。
 - EARLY_BREAKOUT_FILTER_COUNTER_TREND：逆勢通知過濾，
-  預設開啟（1/true/yes/on）；設 0/false/no/off 恢復
-  全部通知（分組仍照常計算與記錄）。
+  預設關閉（2026-12-25 定案恢復逆勢通知）；設
+  1/true/yes/on 重新開啟過濾（分組仍照常計算與記錄）。
 
 本模組只有標準函式庫，不做網路、不送 Telegram（worker
 負責抓 1h K 線、發送時機與圖表）。
@@ -111,10 +114,12 @@ EARLY_BREAKOUT_RVOL_MIN = _env_float('EARLY_BREAKOUT_RVOL_MIN', 1.8)
 EARLY_BREAKOUT_MAX_24H_PCT = _env_float('EARLY_BREAKOUT_MAX_24H_PCT', 15.0)
 EARLY_BREAKOUT_COOLDOWN_HOURS = max(
     0, _env_int('EARLY_BREAKOUT_COOLDOWN_HOURS', 12))
-# 逆勢通知過濾（2026-12-22 使用者定案）：預設開啟，逆勢觸發
-# 只影子記錄不發 Telegram；設 0/false/no/off 恢復全部通知。
+# 逆勢通知過濾：2026-12-22 定案預設開啟，2026-12-25
+# 100 次評估（逆勢 14/39 優於順勢 8/61）後使用者定案
+# 「恢復逆勢通知，關閉過濾」，預設改關閉；env 設
+# 1/true/yes/on 可重新開啟（逆勢只影子記錄不發 Telegram）。
 EARLY_BREAKOUT_FILTER_COUNTER_TREND = _env_bool(
-    'EARLY_BREAKOUT_FILTER_COUNTER_TREND', True)
+    'EARLY_BREAKOUT_FILTER_COUNTER_TREND', False)
 
 # 順勢／逆勢分組（2026-12-20 預先登記定義）：1h EMA50，
 # SMA50 種子、k=2/51；已收盤 1h 根數至少 60 才分組

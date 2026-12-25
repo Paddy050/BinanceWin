@@ -460,6 +460,26 @@ class ClassifyTrendTests(unittest.TestCase):
         self.assertTrue(eb.should_notify_early_breakout(
             'unknown', filter_enabled=True))
 
+    def test_filter_default_off_env_can_reenable(self):
+        # 2026-12-25 定案：預設關閉（逆勢照常通知），
+        # env 設 1 可重新開啟過濾。
+        import importlib
+        import os
+        from unittest import mock
+        self.assertTrue(
+            eb.should_notify_early_breakout('counter_trend'))
+        with mock.patch.dict(
+                os.environ,
+                {'EARLY_BREAKOUT_FILTER_COUNTER_TREND': '1'}):
+            reloaded = importlib.reload(eb)
+            self.assertTrue(
+                reloaded.EARLY_BREAKOUT_FILTER_COUNTER_TREND)
+            self.assertFalse(
+                reloaded.should_notify_early_breakout(
+                    'counter_trend'))
+        importlib.reload(eb)
+        self.assertFalse(eb.EARLY_BREAKOUT_FILTER_COUNTER_TREND)
+
     def test_record_persists_trend_fields(self):
         conn = sqlite3.connect(':memory:')
         eb.init_early_breakout(conn)
@@ -570,7 +590,7 @@ class ScanIntegrationTests(unittest.TestCase):
         cls.worker = worker
 
     def _run_scan(self, enabled, fresh=True, hourly_close=0.20,
-                  filter_counter=True, hourly_fail=False,
+                  filter_counter=None, hourly_fail=False,
                   hourly_bars=100):
         import time as _time
 
@@ -636,7 +656,8 @@ class ScanIntegrationTests(unittest.TestCase):
             w.telegram_photo = lambda *a, **k: None
             w.EARLY_BREAKOUT_ENABLED = enabled
             w.SIGNAL_CHART_ENABLED = False
-            w.EARLY_BREAKOUT_FILTER_COUNTER_TREND = filter_counter
+            if filter_counter is not None:
+                w.EARLY_BREAKOUT_FILTER_COUNTER_TREND = filter_counter
             w.init_db()
             if enabled:
                 with sqlite3.connect(db, timeout=30) as conn:
@@ -669,7 +690,7 @@ class ScanIntegrationTests(unittest.TestCase):
         # 1h EMA50=0.30 > 觸發收盤 0.2276 → 逆勢：不發
         # Telegram，但照常記帳（影子記錄不中斷）。
         stats, sent, eb_rows, _db = self._run_scan(
-            True, hourly_close=0.30)
+            True, hourly_close=0.30, filter_counter=True)
         self.assertEqual(stats.get('early_breakout'), 1)
         self.assertEqual(eb_rows, [('WLD-USDT-SWAP', 0,
                                     'counter_trend', 1)])
@@ -679,6 +700,20 @@ class ScanIntegrationTests(unittest.TestCase):
     def test_counter_trend_notified_when_filter_off(self):
         stats, sent, eb_rows, _db = self._run_scan(
             True, hourly_close=0.30, filter_counter=False)
+        self.assertEqual(stats.get('early_breakout'), 1)
+        self.assertEqual(eb_rows, [('WLD-USDT-SWAP', 1,
+                                    'counter_trend', 0)])
+        eb_msgs = [m for m, k in sent if k == 'early_breakout']
+        self.assertEqual(len(eb_msgs), 1)
+        self.assertIn('趨勢分組：逆勢', eb_msgs[0])
+
+    def test_counter_trend_notified_by_default(self):
+        # 2026-12-25 定案恢復逆勢通知：不覆寫 env 常數時
+        # （模組預設關閉）逆勢觸發照常發 Telegram，分組
+        # 照常記錄、notify_suppressed=0。
+        self.assertFalse(eb.EARLY_BREAKOUT_FILTER_COUNTER_TREND)
+        stats, sent, eb_rows, _db = self._run_scan(
+            True, hourly_close=0.30)
         self.assertEqual(stats.get('early_breakout'), 1)
         self.assertEqual(eb_rows, [('WLD-USDT-SWAP', 1,
                                     'counter_trend', 0)])
