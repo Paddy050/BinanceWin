@@ -104,6 +104,11 @@ CREATE TABLE IF NOT EXISTS signal_features (
     liq_proxy_below_pct REAL,
     liq_proxy_above_share REAL,
     liq_proxy_below_share REAL,
+    daily_macd_state TEXT,
+    daily_macd_hist_pct REAL,
+    daily_resistance_pct REAL,
+    daily_support_pct REAL,
+    daily_trend TEXT,
     PRIMARY KEY (venue, symbol, t, mode, grade)
 )
 """
@@ -307,6 +312,14 @@ _NEW_COLUMNS = (
     ("liq_proxy_below_pct", "REAL"),
     ("liq_proxy_above_share", "REAL"),
     ("liq_proxy_below_share", "REAL"),
+    # 2026-12-31 日線結構層（daily_structure.py）：日線 MACD
+    # 水上/水下/翻轉、阻力/支撐距離、EMA50 趨勢。只記錄，
+    # 不進評分/門檻/通知；資料不足存 NULL。
+    ("daily_macd_state", "TEXT"),
+    ("daily_macd_hist_pct", "REAL"),
+    ("daily_resistance_pct", "REAL"),
+    ("daily_support_pct", "REAL"),
+    ("daily_trend", "TEXT"),
 )
 
 
@@ -516,6 +529,22 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
             r.get("liq_proxy_above_share")),
         "liq_proxy_below_share": _finite_float(
             r.get("liq_proxy_below_share")),
+        # 日線結構（2026-12-31）：daily_structure.py 算好放進 r；
+        # 缺值/非法枚舉存 NULL 不猜。
+        "daily_macd_state": (r.get("daily_macd_state")
+                             if r.get("daily_macd_state") in
+                             ("above_zero", "below_zero",
+                              "crossing_up", "crossing_down")
+                             else None),
+        "daily_macd_hist_pct": _finite_float(
+            r.get("daily_macd_hist_pct")),
+        "daily_resistance_pct": _finite_float(
+            r.get("daily_resistance_pct")),
+        "daily_support_pct": _finite_float(
+            r.get("daily_support_pct")),
+        "daily_trend": (r.get("daily_trend")
+                        if r.get("daily_trend") in
+                        ("above", "below") else None),
     }
     columns = ", ".join(row.keys())
     placeholders = ", ".join("?" * len(row))

@@ -1,3 +1,11 @@
+## 2026-12-31 更新（日線結構層影子記錄）
+
+- 背景：使用者看了 Telegram 頻道 J's Family 的 STRK 日線分析（日線 MACD 水下翻上、阻力區、條件式加倉），要求雷達學日線結構判讀；現行雷達全是 15 分鐘層。使用者批准先加影子記錄累積樣本，不直接改門檻。
+- 新增 `daily_structure.py`，每筆訊號（寫入 `signal_features`）與可操作計畫 A/B 級（寫入 `actionable_plans`）新增 5 欄：`daily_macd_state`（above_zero/below_zero/crossing_up/crossing_down）、`daily_macd_hist_pct`（hist/收盤價%）、`daily_resistance_pct`（最近上方波段高點距現價%，正值；上方無波段高點為 NULL＝空間開放）、`daily_support_pct`（最近下方波段低點距現價%，負值）、`daily_trend`（日線收盤 vs EMA50：above/below）。既有 DB 自動補欄，舊列為 NULL。
+- 定義：只用已收盤日線（抓 150 根、至少 60 根才算，資料不足全 NULL 不猜）；MACD(12,26,9) EMA 遞推與 worker 同公式；阻力/支撐為過去 90 根日線 fractal 波段高/低點（左右各 2 根）中距現價最近者，不做聚類平均。訊號以訊號 K 線收盤時點、計畫以確認時點為切面（as_of），不用切面後的日線。
+- 抓取：只在有訊號/計畫時抓日線，(venue, symbol, UTC 日期) 快取同標的當日只抓一次，不增加全宇宙掃描請求。`DAILY_STRUCTURE_ENABLED=0` 停用（欄位存 NULL）。
+- 只記錄：不進評分、不改強訊號門檻、不改進場／止損／TP、不新增推播。累積樣本後再評估「日線結構＋15 分鐘計畫」是否優於單 15 分鐘，未評估前不當進場依據。測試 538 題全過（原 521＋新增 17）。
+
 ## 2026-12-31 更新（影子特徵：RSI 背離＋清算代理記錄）
 
 - 使用者批准把缺的兩項指標加進影子記錄：新增 `shadow_features.py`，每筆訊號（強訊號／每日候選／觀察，寫入 `signal_features`）與可操作計畫（A/B 級，寫入 `actionable_plans`）新增 8 欄：`rsi_divergence`（bearish/bullish/none）、`rsi_div_strength`（RSI 點數）、`rsi_div_extreme_pct`、`liq_proxy_source`、`liq_proxy_above_pct`、`liq_proxy_below_pct`、`liq_proxy_above_share`、`liq_proxy_below_share`。既有 DB 自動補欄，舊列為 NULL。

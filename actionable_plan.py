@@ -35,6 +35,10 @@ LOG = logging.getLogger('binancewin')
 # actionable_plans，不進評分/分級/推播內容。
 from shadow_features import (SHADOW_FEATURE_COLUMNS,
                              shadow_features_from_bars)
+# 日線結構層（2026-12-31）：日線 MACD/阻力支撐/EMA50 趨勢，
+# 只記錄進 actionable_plans，不進評分/分級/推播內容。
+from daily_structure import (DAILY_STRUCTURE_COLUMNS,
+                             daily_structure_from_bars)
 
 CANDLE_MS = 15 * 60 * 1000
 
@@ -180,13 +184,18 @@ CREATE TABLE IF NOT EXISTS actionable_plans (
     liq_proxy_above_pct REAL,
     liq_proxy_below_pct REAL,
     liq_proxy_above_share REAL,
-    liq_proxy_below_share REAL
+    liq_proxy_below_share REAL,
+    daily_macd_state TEXT,
+    daily_macd_hist_pct REAL,
+    daily_resistance_pct REAL,
+    daily_support_pct REAL,
+    daily_trend TEXT
 )
 """
 _PLANS_NEW_COLUMNS = (
     ('reason_code', 'TEXT'), ('live_price', 'REAL'),
     ('deviation_pct', 'REAL'), ('trigger_ts', 'INTEGER'),
-) + SHADOW_FEATURE_COLUMNS
+) + SHADOW_FEATURE_COLUMNS + DAILY_STRUCTURE_COLUMNS
 
 
 def init_actionable_plan(conn):
@@ -670,12 +679,15 @@ def a_cooldown_ok(conn, symbol, now_ms):
 
 # --- 待確認處理 -------------------------------------------------------------
 def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
-                    paper_open=None, logger=None, fetch_price=None):
+                    paper_open=None, logger=None, fetch_price=None,
+                    fetch_daily_bars=None):
     """處理待確認池：抓 15m K 線→確認判定→共振評分→分級。
 
     fetch_bars(inst_id) 回傳已收盤 15m K 線 dict 列表。
     fetch_price(inst_id) 回傳推播前即時價（A 級守門用；
     未提供時以最新一根已收盤 15m 收盤價代理）。
+    fetch_daily_bars(inst_id) 回傳已收盤日線 dict 列表（日線
+    結構影子記錄用；未提供或失敗時五欄存 NULL，不影響流程）。
     notify_plan(text, plan, pending) 回傳是否送達（A 級才呼叫；
     worker 負責附倉位框圖與 fallback）。
     paper_open(conn, plan, pending) 回傳 paper_trade_id 或 None
@@ -766,6 +778,19 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             [b for b in bars
              if int(b.get('close_ms', 0)) <= int(result['confirm_ts'])])
         plan.update(_shadow)
+        # 日線結構（2026-12-31）：只用確認時點前已收盤的日線
+        # （as_of_ms=confirm_ts，防未來函數），阻力/支撐距離
+        # 以計畫進場價為基準；只記錄，不影響分級與推播。
+        if fetch_daily_bars is not None:
+            try:
+                plan.update(daily_structure_from_bars(
+                    fetch_daily_bars(inst_id) or [],
+                    current_price=entry,
+                    as_of_ms=int(result['confirm_ts'])))
+            except Exception:
+                if logger:
+                    logger.warning(
+                        'actionable daily structure failed %s', symbol)
         plan.update({'grade': grade, 'score': score,
                      'channels': channels, 'inst_id': inst_id,
                      'confirm_ts': result['confirm_ts'],
@@ -815,8 +840,10 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             'rsi_divergence,rsi_div_strength,rsi_div_extreme_pct,'
             'liq_proxy_source,liq_proxy_above_pct,'
             'liq_proxy_below_pct,liq_proxy_above_share,'
-            'liq_proxy_below_share) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'liq_proxy_below_share,'
+            'daily_macd_state,daily_macd_hist_pct,'
+            'daily_resistance_pct,daily_support_pct,daily_trend) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (symbol, inst_id, direction, grade, score,
              ','.join(channels), plan['entry'],
              plan['entry_zone_low'], plan['entry_zone_high'],
@@ -832,7 +859,12 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
              plan.get('liq_proxy_above_pct'),
              plan.get('liq_proxy_below_pct'),
              plan.get('liq_proxy_above_share'),
-             plan.get('liq_proxy_below_share')))
+             plan.get('liq_proxy_below_share'),
+             plan.get('daily_macd_state'),
+             plan.get('daily_macd_hist_pct'),
+             plan.get('daily_resistance_pct'),
+             plan.get('daily_support_pct'),
+             plan.get('daily_trend')))
         plan_id = cur.lastrowid
         plan['id'] = plan_id
         conn.execute(
@@ -906,7 +938,8 @@ def _default_paper_open(conn, plan, pending):
 
 
 def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
-                         now_ms=None, logger=None, fetch_price=None):
+                         now_ms=None, logger=None, fetch_price=None,
+                         fetch_daily_bars=None):
     """一輪：攝取觸發→處理待確認。回傳 summary。"""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
@@ -914,7 +947,8 @@ def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
     summary = process_pending(conn, fetch_bars,
                               notify_plan=notify_plan,
                               now_ms=now_ms, logger=logger,
-                              fetch_price=fetch_price)
+                              fetch_price=fetch_price,
+                              fetch_daily_bars=fetch_daily_bars)
     summary['ingested'] = ingested
     if logger and (ingested or summary['confirmed_a']
                    or summary['confirmed_b'] or summary['expired']

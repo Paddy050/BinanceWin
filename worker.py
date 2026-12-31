@@ -15,6 +15,9 @@ from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KE
 from signal_log import health_check, init_signal_log, log_signal, update_outcome
 # 影子特徵（2026-12-31）：RSI 背離＋清算代理，只記錄不進評分。
 from shadow_features import shadow_features_from_bars
+# 日線結構層（2026-12-31）：日線 MACD/阻力支撐/EMA50 趨勢，
+# 只隨訊號與計畫記錄，不進評分/門檻/推播。見 daily_structure.py。
+from daily_structure import daily_structure_from_bars
 from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
 # v2 主設定（2026-12-16 使用者授權）：既有強訊號之上再加五道門檻，
 # 未過關降級為觀察（記錄＋digest，不發即時強訊號）。設定與門檻
@@ -362,10 +365,10 @@ def bingx_universe():
     return [s for _, s in ranked[:TOP_N]]
 
 def candles(venue, symbol, interval, limit=220):
-    duration = {'1m':60000,'5m':300000, '15m':900000, '1h':3600000, '4h':14400000}[interval]
+    duration = {'1m':60000,'5m':300000, '15m':900000, '1h':3600000, '4h':14400000, '1d':86400000}[interval]
     rows = []
     if venue == 'OKX':
-        data = okx_get('/api/v5/market/history-candles', {'instId': symbol, 'bar': {'1m':'1m','5m':'5m','15m':'15m','1h':'1H','4h':'4H'}[interval], 'limit': min(limit, 300)})
+        data = okx_get('/api/v5/market/history-candles', {'instId': symbol, 'bar': {'1m':'1m','5m':'5m','15m':'15m','1h':'1H','4h':'4H','1d':'1D'}[interval], 'limit': min(limit, 300)})
         for x in data:
             if len(x) < 9 or str(x[8]) != '1':
                 continue
@@ -386,6 +389,46 @@ def candles(venue, symbol, interval, limit=220):
         raise MarketError(f'No closed candles: {venue} {symbol}')
     df = df.drop_duplicates('open_ms').sort_values('open_ms').reset_index(drop=True)
     return df[df.close_ms < int(time.time() * 1000)].reset_index(drop=True)
+
+# 日線結構影子記錄（2026-12-31）：已收盤日線一天只變一次，
+# 以 (venue, symbol, UTC 日期) 快取，同標的當日只抓一次；
+# 只在有訊號／計畫時才抓，不增加全宇宙掃描請求。
+# DAILY_STRUCTURE_ENABLED=0 停用（欄位存 NULL，行為回到舊版）。
+DAILY_STRUCTURE_ENABLED = os.getenv(
+    'DAILY_STRUCTURE_ENABLED', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
+_DAILY_BARS_CACHE = {}
+
+
+def fetch_daily_bars(venue, symbol):
+    """已收盤日線 dict 列表（150 根）；停用或失敗回傳 []。
+
+    candles() 已過濾未收盤根（OKX confirm 旗標＋close_ms<now），
+    不會用到未收盤日線。失敗不進快取，下一筆訊號再重試。
+    """
+    if not DAILY_STRUCTURE_ENABLED:
+        return []
+    day = datetime.now(timezone.utc).date().isoformat()
+    key = (venue, symbol, day)
+    cached = _DAILY_BARS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        df = candles(venue, symbol, '1d', 150)
+        bars = [{'open_ms': int(r.open_ms), 'close_ms': int(r.close_ms),
+                 'open': float(r.open), 'high': float(r.high),
+                 'low': float(r.low), 'close': float(r.close),
+                 'quote_volume': float(r.quote_volume)}
+                for r in df.itertuples()]
+    except Exception:
+        LOG.warning('daily bars fetch failed %s %s', venue, symbol)
+        return []
+    # 清掉舊日期，避免快取無限長大。
+    for stale in [k for k in _DAILY_BARS_CACHE if k[2] != day]:
+        del _DAILY_BARS_CACHE[stale]
+    _DAILY_BARS_CACHE[key] = bars
+    return bars
+
 
 def cvd_proxy_from_bars(closes, opens, quote_volumes):
     """K 線量價代理（CVD proxy），純函式，方便單元測試。
@@ -857,6 +900,11 @@ def _actionable_fetch_bars(inst_id):
              'quote_volume': float(r.quote_volume)}
             for r in df.itertuples()]
 
+def _actionable_fetch_daily(inst_id):
+    """日線結構影子記錄用已收盤日線（OKX，當日快取）。"""
+    return fetch_daily_bars('OKX', inst_id)
+
+
 def _actionable_fetch_price(inst_id):
     """A 級推播前即時價（OKX ticker），供進場過期守門。"""
     return live_price('OKX', inst_id)
@@ -906,7 +954,8 @@ def _actionable_plan_loop():
                 run_actionable_cycle(
                     _apc, _actionable_fetch_bars,
                     notify_plan=_actionable_notify_plan, logger=LOG,
-                    fetch_price=_actionable_fetch_price)
+                    fetch_price=_actionable_fetch_price,
+                    fetch_daily_bars=_actionable_fetch_daily)
         except Exception:
             LOG.exception('actionable plan cycle failed; will retry')
         time.sleep(max(30, ACTIONABLE_INTERVAL_MIN * 60
@@ -1415,6 +1464,19 @@ def scan_once():
                 r['oi_stale'] = deriv_ages.get('oi_stale')
                 r['funding_age_s'] = deriv_ages.get('funding_age_s')
                 r['atr_pctile'] = atr_pctile
+            # 日線結構（2026-12-31）：只在有訊號列時抓日線
+            # （當日快取），五欄附到每列隨 log_signal 記錄；
+            # 只記錄，不進 v2 門檻/評分/推播。失敗存 NULL。
+            if rows:
+                try:
+                    _daily = daily_structure_from_bars(
+                        fetch_daily_bars(venue, symbol),
+                        current_price=rows[0].get('price'),
+                        as_of_ms=int(d.iloc[-1].close_ms))
+                    for r in rows:
+                        r.update(_daily)
+                except Exception:
+                    LOG.warning('daily structure failed %s', symbol)
             # v2 主設定：既有強訊號再過五道門檻，未過關降級為觀察
             # （仍記錄、進 digest，不發即時強訊號）。必須在 watch_rows
             # 與 ranked 判定之前套用，降級原因會進 digest 的「未通過」。
