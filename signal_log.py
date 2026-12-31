@@ -109,6 +109,10 @@ CREATE TABLE IF NOT EXISTS signal_features (
     daily_resistance_pct REAL,
     daily_support_pct REAL,
     daily_trend TEXT,
+    adx_15m REAL,
+    adx_1h REAL,
+    bbw_pct_15m REAL,
+    bbw_percentile_15m REAL,
     PRIMARY KEY (venue, symbol, t, mode, grade)
 )
 """
@@ -320,6 +324,13 @@ _NEW_COLUMNS = (
     ("daily_resistance_pct", "REAL"),
     ("daily_support_pct", "REAL"),
     ("daily_trend", "TEXT"),
+    # 2026-12-31 ADX＋布林寬度百分位（trend_volatility.py）：
+    # 趨勢強度與波動擠壓。只記錄，不進評分/門檻/通知；
+    # adx_1h 與既有 adx 同公式同值（兩表統一欄位）。
+    ("adx_15m", "REAL"),
+    ("adx_1h", "REAL"),
+    ("bbw_pct_15m", "REAL"),
+    ("bbw_percentile_15m", "REAL"),
 )
 
 
@@ -545,6 +556,13 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
         "daily_trend": (r.get("daily_trend")
                         if r.get("daily_trend") in
                         ("above", "below") else None),
+        # ADX＋布林寬度（2026-12-31）：trend_volatility.py
+        # 算好放進 r；缺值存 NULL 不猜。
+        "adx_15m": _finite_float(r.get("adx_15m")),
+        "adx_1h": _finite_float(r.get("adx_1h")),
+        "bbw_pct_15m": _finite_float(r.get("bbw_pct_15m")),
+        "bbw_percentile_15m": _finite_float(
+            r.get("bbw_percentile_15m")),
     }
     columns = ", ".join(row.keys())
     placeholders = ", ".join("?" * len(row))

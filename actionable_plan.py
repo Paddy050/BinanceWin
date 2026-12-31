@@ -39,6 +39,8 @@ from shadow_features import (SHADOW_FEATURE_COLUMNS,
 # 只記錄進 actionable_plans，不進評分/分級/推播內容。
 from daily_structure import (DAILY_STRUCTURE_COLUMNS,
                              daily_structure_from_bars)
+from trend_volatility import (TREND_VOLATILITY_COLUMNS,
+                              trend_volatility_from_bars)
 
 CANDLE_MS = 15 * 60 * 1000
 
@@ -189,13 +191,18 @@ CREATE TABLE IF NOT EXISTS actionable_plans (
     daily_macd_hist_pct REAL,
     daily_resistance_pct REAL,
     daily_support_pct REAL,
-    daily_trend TEXT
+    daily_trend TEXT,
+    adx_15m REAL,
+    adx_1h REAL,
+    bbw_pct_15m REAL,
+    bbw_percentile_15m REAL
 )
 """
 _PLANS_NEW_COLUMNS = (
     ('reason_code', 'TEXT'), ('live_price', 'REAL'),
     ('deviation_pct', 'REAL'), ('trigger_ts', 'INTEGER'),
-) + SHADOW_FEATURE_COLUMNS + DAILY_STRUCTURE_COLUMNS
+) + SHADOW_FEATURE_COLUMNS + DAILY_STRUCTURE_COLUMNS \
+    + TREND_VOLATILITY_COLUMNS
 
 
 def init_actionable_plan(conn):
@@ -680,7 +687,8 @@ def a_cooldown_ok(conn, symbol, now_ms):
 # --- 待確認處理 -------------------------------------------------------------
 def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
                     paper_open=None, logger=None, fetch_price=None,
-                    fetch_daily_bars=None):
+                    fetch_daily_bars=None, fetch_hourly_bars=None,
+                    record_trend_volatility=True):
     """處理待確認池：抓 15m K 線→確認判定→共振評分→分級。
 
     fetch_bars(inst_id) 回傳已收盤 15m K 線 dict 列表。
@@ -778,6 +786,25 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             [b for b in bars
              if int(b.get('close_ms', 0)) <= int(result['confirm_ts'])])
         plan.update(_shadow)
+        # ADX＋布林寬度（2026-12-31）：15m 用確認根（含）以前
+        # 已收盤 K 線（同一切面），1h 由 fetch_hourly_bars 注入
+        # 並以 confirm_ts 切面過濾；只記錄，不影響分級與推播。
+        if record_trend_volatility:
+            try:
+                _hourly = None
+                if fetch_hourly_bars is not None:
+                    _hourly = [b for b in
+                               (fetch_hourly_bars(inst_id) or [])
+                               if int(b.get('close_ms', 0))
+                               <= int(result['confirm_ts'])]
+                plan.update(trend_volatility_from_bars(
+                    [b for b in bars
+                     if int(b.get('close_ms', 0))
+                     <= int(result['confirm_ts'])], _hourly))
+            except Exception:
+                if logger:
+                    logger.warning(
+                        'actionable trend volatility failed %s', symbol)
         # 日線結構（2026-12-31）：只用確認時點前已收盤的日線
         # （as_of_ms=confirm_ts，防未來函數），阻力/支撐距離
         # 以計畫進場價為基準；只記錄，不影響分級與推播。
@@ -842,8 +869,9 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             'liq_proxy_below_pct,liq_proxy_above_share,'
             'liq_proxy_below_share,'
             'daily_macd_state,daily_macd_hist_pct,'
-            'daily_resistance_pct,daily_support_pct,daily_trend) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'daily_resistance_pct,daily_support_pct,daily_trend,'
+            'adx_15m,adx_1h,bbw_pct_15m,bbw_percentile_15m) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (symbol, inst_id, direction, grade, score,
              ','.join(channels), plan['entry'],
              plan['entry_zone_low'], plan['entry_zone_high'],
@@ -864,7 +892,10 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
              plan.get('daily_macd_hist_pct'),
              plan.get('daily_resistance_pct'),
              plan.get('daily_support_pct'),
-             plan.get('daily_trend')))
+             plan.get('daily_trend'),
+             plan.get('adx_15m'), plan.get('adx_1h'),
+             plan.get('bbw_pct_15m'),
+             plan.get('bbw_percentile_15m')))
         plan_id = cur.lastrowid
         plan['id'] = plan_id
         conn.execute(
@@ -939,7 +970,8 @@ def _default_paper_open(conn, plan, pending):
 
 def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
                          now_ms=None, logger=None, fetch_price=None,
-                         fetch_daily_bars=None):
+                         fetch_daily_bars=None, fetch_hourly_bars=None,
+                         record_trend_volatility=True):
     """一輪：攝取觸發→處理待確認。回傳 summary。"""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
@@ -948,7 +980,10 @@ def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
                               notify_plan=notify_plan,
                               now_ms=now_ms, logger=logger,
                               fetch_price=fetch_price,
-                              fetch_daily_bars=fetch_daily_bars)
+                              fetch_daily_bars=fetch_daily_bars,
+                              fetch_hourly_bars=fetch_hourly_bars,
+                              record_trend_volatility=
+                              record_trend_volatility)
     summary['ingested'] = ingested
     if logger and (ingested or summary['confirmed_a']
                    or summary['confirmed_b'] or summary['expired']

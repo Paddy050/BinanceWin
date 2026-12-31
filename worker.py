@@ -18,6 +18,13 @@ from shadow_features import shadow_features_from_bars
 # 日線結構層（2026-12-31）：日線 MACD/阻力支撐/EMA50 趨勢，
 # 只隨訊號與計畫記錄，不進評分/門檻/推播。見 daily_structure.py。
 from daily_structure import daily_structure_from_bars
+# ADX＋布林寬度百分位（2026-12-31）：趨勢強度/波動擠壓影子
+# 記錄，只隨訊號與計畫記錄，不進評分/門檻/推播。
+# 見 trend_volatility.py。ADX_BBW_ENABLED=0 停用（欄位存 NULL）。
+from trend_volatility import trend_volatility_from_bars
+ADX_BBW_ENABLED = os.getenv(
+    'ADX_BBW_ENABLED', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
 from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
 # v2 主設定（2026-12-16 使用者授權）：既有強訊號之上再加五道門檻，
 # 未過關降級為觀察（記錄＋digest，不發即時強訊號）。設定與門檻
@@ -559,12 +566,19 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False, diagnostics=None):
         return None
     # 影子特徵（2026-12-31）：RSI 背離＋清算成交量節點代理，
     # 已收盤 15m 計算，只隨訊號記錄，不進評分/門檻/通知。
-    _shadow = shadow_features_from_bars([
+    _bars15 = [
         {'close_ms': int(b.close_ms), 'open': float(b.open),
          'high': float(b.high), 'low': float(b.low),
          'close': float(b.close),
          'quote_volume': float(b.quote_volume)}
-        for b in d15.itertuples()])
+        for b in d15.itertuples()]
+    _shadow = shadow_features_from_bars(_bars15)
+    # ADX＋布林寬度（2026-12-31）：已收盤 15m＋1h（h 已以
+    # 訊號 K 線收盤切面），只隨訊號記錄，不進評分/門檻/通知。
+    _tv = trend_volatility_from_bars(_bars15, [
+        {'close_ms': int(b.close_ms), 'high': float(b.high),
+         'low': float(b.low), 'close': float(b.close)}
+        for b in h.itertuples()]) if ADX_BBW_ENABLED else {}
     results=[]; compared=[]
     if in_event_blackout(datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc)):
         if diagnostics is not None: diagnostics['reasons']={'事件封鎖'}
@@ -611,7 +625,7 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False, diagnostics=None):
             list(_recent.close), list(_recent.open), list(_recent.quote_volume))
         results.append({'direction':direction,'grade':grade,'score':int(score),'missing':missing,'price':entry,
                         'stop':stop,'target':target,'atr':volatility,'volume':volume,'rsi':rv,'k':kval,'d':dval,
-                        'j':jval,'macd':macd1,'macd_4h':macd4,'cvd_proxy':cvd_proxy,**_shadow,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
+                        'j':jval,'macd':macd1,'macd_4h':macd4,'cvd_proxy':cvd_proxy,**_shadow,**_tv,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
     chosen=max(results,key=lambda r:r['score']) if results else None
     if diagnostics is not None and compared:
         best=next(item for item in compared if item[1]==chosen['direction']) if chosen else max(compared,key=lambda x:x[0])
@@ -889,16 +903,26 @@ def _velocity_alert_loop():
                        - (time.time() - started)))
 
 def _actionable_fetch_bars(inst_id):
-    """待確認判定用已收盤 15m K 線（OKX，抓 120 根涵蓋確認窗＋影子特徵回望）。"""
-    # 120 根：確認判定只看觸發後至多 4 根，多抓的歷史供
-    # 影子特徵（RSI 背離回望 48 根、清算代理 96 根）計算，
-    # 同一次請求、limit 參數不同，不增加請求數。
-    df = candles('OKX', inst_id, '15m', 120)
+    """待確認判定用已收盤 15m K 線（OKX，抓 300 根涵蓋確認窗＋影子回望）。"""
+    # 300 根（OKX 單次上限）：確認判定只看觸發後至多 4 根，
+    # 多抓的歷史供影子特徵（RSI 背離 48 根、清算代理 96 根、
+    # ADX/布林寬度最近 220 根）計算，同一次請求不增加請求數。
+    df = candles('OKX', inst_id, '15m', 300)
     return [{'open_ms': int(r.open_ms), 'close_ms': int(r.close_ms),
              'open': float(r.open), 'high': float(r.high),
              'low': float(r.low), 'close': float(r.close),
              'quote_volume': float(r.quote_volume)}
             for r in df.itertuples()]
+
+def _actionable_fetch_hourly(inst_id):
+    """ADX 1h 影子記錄用已收盤 1h K 線（OKX，110 根同訊號路徑）。"""
+    df = candles('OKX', inst_id, '1h', 110)
+    return [{'open_ms': int(r.open_ms), 'close_ms': int(r.close_ms),
+             'open': float(r.open), 'high': float(r.high),
+             'low': float(r.low), 'close': float(r.close),
+             'quote_volume': float(r.quote_volume)}
+            for r in df.itertuples()]
+
 
 def _actionable_fetch_daily(inst_id):
     """日線結構影子記錄用已收盤日線（OKX，當日快取）。"""
@@ -955,7 +979,10 @@ def _actionable_plan_loop():
                     _apc, _actionable_fetch_bars,
                     notify_plan=_actionable_notify_plan, logger=LOG,
                     fetch_price=_actionable_fetch_price,
-                    fetch_daily_bars=_actionable_fetch_daily)
+                    fetch_daily_bars=_actionable_fetch_daily,
+                    fetch_hourly_bars=(_actionable_fetch_hourly
+                                       if ADX_BBW_ENABLED else None),
+                    record_trend_volatility=ADX_BBW_ENABLED)
         except Exception:
             LOG.exception('actionable plan cycle failed; will retry')
         time.sleep(max(30, ACTIONABLE_INTERVAL_MIN * 60
