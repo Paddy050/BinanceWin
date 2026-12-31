@@ -96,6 +96,14 @@ CREATE TABLE IF NOT EXISTS signal_features (
     target_r REAL,
     shadow_expected_r REAL,
     shadow_confidence TEXT,
+    rsi_divergence TEXT,
+    rsi_div_strength REAL,
+    rsi_div_extreme_pct REAL,
+    liq_proxy_source TEXT,
+    liq_proxy_above_pct REAL,
+    liq_proxy_below_pct REAL,
+    liq_proxy_above_share REAL,
+    liq_proxy_below_share REAL,
     PRIMARY KEY (venue, symbol, t, mode, grade)
 )
 """
@@ -288,6 +296,17 @@ _NEW_COLUMNS = (
     ("target_r", "REAL"),
     ("shadow_expected_r", "REAL"),
     ("shadow_confidence", "TEXT"),
+    # 2026-12-31 影子特徵：RSI 背離＋清算熱力圖成交量節點代理
+    # （shadow_features.py）。只記錄，不進評分/門檻/通知；
+    # liq_proxy 不是真實清算數據，source 欄位標明代理方式。
+    ("rsi_divergence", "TEXT"),
+    ("rsi_div_strength", "REAL"),
+    ("rsi_div_extreme_pct", "REAL"),
+    ("liq_proxy_source", "TEXT"),
+    ("liq_proxy_above_pct", "REAL"),
+    ("liq_proxy_below_pct", "REAL"),
+    ("liq_proxy_above_share", "REAL"),
+    ("liq_proxy_below_share", "REAL"),
 )
 
 
@@ -478,6 +497,25 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
         "target_r": target_r,
         "shadow_expected_r": shadow_r,
         "shadow_confidence": shadow_conf,
+        # 影子特徵（2026-12-31）：worker/actionable 以
+        # shadow_features.py 算好放進 r；缺值存 NULL 不猜，
+        # liq_proxy_source 缺值存 'unavailable' 明示無數據。
+        "rsi_divergence": (r.get("rsi_divergence")
+                           if r.get("rsi_divergence") in
+                           ("bearish", "bullish", "none") else None),
+        "rsi_div_strength": _finite_float(r.get("rsi_div_strength")),
+        "rsi_div_extreme_pct": _finite_float(
+            r.get("rsi_div_extreme_pct")),
+        "liq_proxy_source": (r.get("liq_proxy_source")
+                             or "unavailable"),
+        "liq_proxy_above_pct": _finite_float(
+            r.get("liq_proxy_above_pct")),
+        "liq_proxy_below_pct": _finite_float(
+            r.get("liq_proxy_below_pct")),
+        "liq_proxy_above_share": _finite_float(
+            r.get("liq_proxy_above_share")),
+        "liq_proxy_below_share": _finite_float(
+            r.get("liq_proxy_below_share")),
     }
     columns = ", ".join(row.keys())
     placeholders = ", ".join("?" * len(row))

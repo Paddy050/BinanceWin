@@ -13,6 +13,8 @@ import shutil
 from collections import Counter
 from digest55 import build_digest, failed_extended, tally, watch_entry, STATS_KEY
 from signal_log import health_check, init_signal_log, log_signal, update_outcome
+# 影子特徵（2026-12-31）：RSI 背離＋清算代理，只記錄不進評分。
+from shadow_features import shadow_features_from_bars
 from db_path import backup_dir_for, ensure_db_ready, resolve_db_path
 # v2 主設定（2026-12-16 使用者授權）：既有強訊號之上再加五道門檻，
 # 未過關降級為觀察（記錄＋digest，不發即時強訊號）。設定與門檻
@@ -512,6 +514,14 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False, diagnostics=None):
     volatility = float(atr(d15).iloc[-1])
     if not all(np.isfinite(x) for x in (volume,rv,kval,dval,jval,macd1,macd4,ma4,ma5,volatility)) or volatility<=0:
         return None
+    # 影子特徵（2026-12-31）：RSI 背離＋清算成交量節點代理，
+    # 已收盤 15m 計算，只隨訊號記錄，不進評分/門檻/通知。
+    _shadow = shadow_features_from_bars([
+        {'close_ms': int(b.close_ms), 'open': float(b.open),
+         'high': float(b.high), 'low': float(b.low),
+         'close': float(b.close),
+         'quote_volume': float(b.quote_volume)}
+        for b in d15.itertuples()])
     results=[]; compared=[]
     if in_event_blackout(datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc)):
         if diagnostics is not None: diagnostics['reasons']={'事件封鎖'}
@@ -558,7 +568,7 @@ def evaluate(d15, d1h, d4h=None, d5m=None, historical=False, diagnostics=None):
             list(_recent.close), list(_recent.open), list(_recent.quote_volume))
         results.append({'direction':direction,'grade':grade,'score':int(score),'missing':missing,'price':entry,
                         'stop':stop,'target':target,'atr':volatility,'volume':volume,'rsi':rv,'k':kval,'d':dval,
-                        'j':jval,'macd':macd1,'macd_4h':macd4,'cvd_proxy':cvd_proxy,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
+                        'j':jval,'macd':macd1,'macd_4h':macd4,'cvd_proxy':cvd_proxy,**_shadow,'checks':checks,'room_r':room_r,'extension_atr':extension,'candle':datetime.fromtimestamp(int(row.close_ms)/1000,timezone.utc).isoformat()})
     chosen=max(results,key=lambda r:r['score']) if results else None
     if diagnostics is not None and compared:
         best=next(item for item in compared if item[1]==chosen['direction']) if chosen else max(compared,key=lambda x:x[0])
@@ -836,11 +846,15 @@ def _velocity_alert_loop():
                        - (time.time() - started)))
 
 def _actionable_fetch_bars(inst_id):
-    """待確認判定用已收盤 15m K 線（OKX，抓 30 根涵蓋確認窗）。"""
-    df = candles('OKX', inst_id, '15m', 30)
+    """待確認判定用已收盤 15m K 線（OKX，抓 120 根涵蓋確認窗＋影子特徵回望）。"""
+    # 120 根：確認判定只看觸發後至多 4 根，多抓的歷史供
+    # 影子特徵（RSI 背離回望 48 根、清算代理 96 根）計算，
+    # 同一次請求、limit 參數不同，不增加請求數。
+    df = candles('OKX', inst_id, '15m', 120)
     return [{'open_ms': int(r.open_ms), 'close_ms': int(r.close_ms),
              'open': float(r.open), 'high': float(r.high),
-             'low': float(r.low), 'close': float(r.close)}
+             'low': float(r.low), 'close': float(r.close),
+             'quote_volume': float(r.quote_volume)}
             for r in df.itertuples()]
 
 def _actionable_fetch_price(inst_id):

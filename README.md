@@ -1,3 +1,10 @@
+## 2026-12-31 更新（影子特徵：RSI 背離＋清算代理記錄）
+
+- 使用者批准把缺的兩項指標加進影子記錄：新增 `shadow_features.py`，每筆訊號（強訊號／每日候選／觀察，寫入 `signal_features`）與可操作計畫（A/B 級，寫入 `actionable_plans`）新增 8 欄：`rsi_divergence`（bearish/bullish/none）、`rsi_div_strength`（RSI 點數）、`rsi_div_extreme_pct`、`liq_proxy_source`、`liq_proxy_above_pct`、`liq_proxy_below_pct`、`liq_proxy_above_share`、`liq_proxy_below_share`。既有 DB 自動補欄，舊列為 NULL。
+- RSI 背離定義：已收盤 15m、RSI(14) Wilder 平滑，回望 48 根（12 小時，不含最新根）；最新收盤創 48 根新高但 RSI 未創 48 根新高＝bearish，鏡像＝bullish，強度為 RSI 差距點數。資料不足存 NULL 不猜。
+- 清算熱力圖：無免費公開 API（Coinglass API 無免費層、熱力圖端點需 Professional 方案；Binance 公開 allForceOrders 已停維護），不捏造清算密集區。改記誠實標明的成交量節點代理：最近 96 根 15m（24h）典型價以 quote_volume 加權分 24 bin，記錄現價上下成交量最大 bin 的距離%與佔比，`liq_proxy_source='volume_node_proxy_24h'`；資料不足為 'unavailable'。這不是真實清算價分布，不得解讀為清算磁吸位已證實。
+- 只記錄：不進評分、不改強訊號門檻、不改進場／止損／TP、不新增推播。累積樣本後再評估預測力，未評估前不當進場依據。A 級確認 K 線抓取由 30 根增至 120 根（同一次請求）供回望計算，確認判定不變。測試 521 題全過（原 507＋新增 14）。
+
 ## 2026-12-26 更新（可操作計畫進場過期守門）
 
 - 背景：LIT A 級計畫 04:47 推播（進場區 2.62111–2.629），使用者 04:56 截圖現價 2.6071、剛衝高 2.7067，指出推播到達時價格已脫離進場區、計畫不可執行。根因：攝取窗 6 小時內的舊觸發也會進待確認池，確認判定取觸發後第一根確認 15m 的收盤價為基準，舊觸發的確認根可能早已收盤，基準價回溯數小時仍照推 A 級，紙上開倉亦回溯 confirm_ts。

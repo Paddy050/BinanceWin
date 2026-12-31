@@ -31,6 +31,11 @@ import time
 
 LOG = logging.getLogger('binancewin')
 
+# 影子特徵（2026-12-31）：RSI 背離＋清算代理，只記錄進
+# actionable_plans，不進評分/分級/推播內容。
+from shadow_features import (SHADOW_FEATURE_COLUMNS,
+                             shadow_features_from_bars)
+
 CANDLE_MS = 15 * 60 * 1000
 
 
@@ -167,12 +172,21 @@ CREATE TABLE IF NOT EXISTS actionable_plans (
     reason_code TEXT,
     live_price REAL,
     deviation_pct REAL,
-    trigger_ts INTEGER
+    trigger_ts INTEGER,
+    rsi_divergence TEXT,
+    rsi_div_strength REAL,
+    rsi_div_extreme_pct REAL,
+    liq_proxy_source TEXT,
+    liq_proxy_above_pct REAL,
+    liq_proxy_below_pct REAL,
+    liq_proxy_above_share REAL,
+    liq_proxy_below_share REAL
 )
 """
 _PLANS_NEW_COLUMNS = (
     ('reason_code', 'TEXT'), ('live_price', 'REAL'),
-    ('deviation_pct', 'REAL'), ('trigger_ts', 'INTEGER'))
+    ('deviation_pct', 'REAL'), ('trigger_ts', 'INTEGER'),
+) + SHADOW_FEATURE_COLUMNS
 
 
 def init_actionable_plan(conn):
@@ -746,6 +760,12 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             conn.commit()
             summary['invalidated'].append(symbol)
             continue
+        # 影子特徵：只用確認根（含）以前的已收盤 K 線，
+        # 與計畫基準同一切面；只記錄，不影響分級與推播。
+        _shadow = shadow_features_from_bars(
+            [b for b in bars
+             if int(b.get('close_ms', 0)) <= int(result['confirm_ts'])])
+        plan.update(_shadow)
         plan.update({'grade': grade, 'score': score,
                      'channels': channels, 'inst_id': inst_id,
                      'confirm_ts': result['confirm_ts'],
@@ -791,8 +811,12 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             '(symbol,inst_id,direction,grade,score,channels,entry,'
             'entry_zone_low,entry_zone_high,stop,tp1,tp2,risk_pct,'
             'confirm_ts,notified,paper_trade_id,created_at,'
-            'reason_code,live_price,deviation_pct,trigger_ts) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'reason_code,live_price,deviation_pct,trigger_ts,'
+            'rsi_divergence,rsi_div_strength,rsi_div_extreme_pct,'
+            'liq_proxy_source,liq_proxy_above_pct,'
+            'liq_proxy_below_pct,liq_proxy_above_share,'
+            'liq_proxy_below_share) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (symbol, inst_id, direction, grade, score,
              ','.join(channels), plan['entry'],
              plan['entry_zone_low'], plan['entry_zone_high'],
@@ -800,7 +824,15 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
              plan['risk_pct'], int(result['confirm_ts']), 0, None,
              int(now_ms), plan.get('reason_code'),
              plan.get('live_price'), plan.get('deviation_pct'),
-             int(trigger_ts)))
+             int(trigger_ts),
+             plan.get('rsi_divergence'),
+             plan.get('rsi_div_strength'),
+             plan.get('rsi_div_extreme_pct'),
+             plan.get('liq_proxy_source') or 'unavailable',
+             plan.get('liq_proxy_above_pct'),
+             plan.get('liq_proxy_below_pct'),
+             plan.get('liq_proxy_above_share'),
+             plan.get('liq_proxy_below_share')))
         plan_id = cur.lastrowid
         plan['id'] = plan_id
         conn.execute(
