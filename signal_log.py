@@ -113,6 +113,15 @@ CREATE TABLE IF NOT EXISTS signal_features (
     adx_1h REAL,
     bbw_pct_15m REAL,
     bbw_percentile_15m REAL,
+    bottom_box_source TEXT,
+    box_state TEXT,
+    box_top_pct REAL,
+    box_bottom_pct REAL,
+    box_width_pct REAL,
+    box_position_pct REAL,
+    box_days INTEGER,
+    desc_trendline_pct REAL,
+    breakout_trigger_pct REAL,
     PRIMARY KEY (venue, symbol, t, mode, grade)
 )
 """
@@ -331,6 +340,18 @@ _NEW_COLUMNS = (
     ("adx_1h", "REAL"),
     ("bbw_pct_15m", "REAL"),
     ("bbw_percentile_15m", "REAL"),
+    # 2027-01-02 底部箱體分形（bottom_box.py）：大週期底部
+    # 箱體＋下降趨勢線＋突破觸發距離。只記錄，不進評分/門檻/
+    # 通知；資料不足 source='unavailable'、其餘 NULL。
+    ("bottom_box_source", "TEXT"),
+    ("box_state", "TEXT"),
+    ("box_top_pct", "REAL"),
+    ("box_bottom_pct", "REAL"),
+    ("box_width_pct", "REAL"),
+    ("box_position_pct", "REAL"),
+    ("box_days", "INTEGER"),
+    ("desc_trendline_pct", "REAL"),
+    ("breakout_trigger_pct", "REAL"),
 )
 
 
@@ -563,6 +584,27 @@ def log_signal(conn, venue, symbol, r, btc_direction, regime, spread_bps=None):
         "bbw_pct_15m": _finite_float(r.get("bbw_pct_15m")),
         "bbw_percentile_15m": _finite_float(
             r.get("bbw_percentile_15m")),
+        # 底部箱體分形（2027-01-02）：bottom_box.py 算好放進 r；
+        # 缺值/非法枚舉存 NULL，source 缺值存 'unavailable'。
+        "bottom_box_source": (r.get("bottom_box_source")
+                              or "unavailable"),
+        "box_state": (r.get("box_state")
+                      if r.get("box_state") in
+                      ("in_box", "breakout", "below_box", "no_box")
+                      else None),
+        "box_top_pct": _finite_float(r.get("box_top_pct")),
+        "box_bottom_pct": _finite_float(r.get("box_bottom_pct")),
+        "box_width_pct": _finite_float(r.get("box_width_pct")),
+        "box_position_pct": _finite_float(
+            r.get("box_position_pct")),
+        "box_days": (int(r["box_days"])
+                     if isinstance(r.get("box_days"), (int, float))
+                     and r["box_days"] == r["box_days"]
+                     else None),
+        "desc_trendline_pct": _finite_float(
+            r.get("desc_trendline_pct")),
+        "breakout_trigger_pct": _finite_float(
+            r.get("breakout_trigger_pct")),
     }
     columns = ", ".join(row.keys())
     placeholders = ", ".join("?" * len(row))

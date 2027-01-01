@@ -1,3 +1,10 @@
+## 2027-01-02 更新（底部箱體分形影子記錄）
+
+- 使用者批准把 J's Family 式判讀（大週期底部箱體＋下降趨勢線壓制＋突破觸發價才啟動）量化進影子記錄：新增 `bottom_box.py`，每筆訊號（寫入 `signal_features`）與可操作計畫 A/B 級（寫入 `actionable_plans`）新增 9 欄：`bottom_box_source`（daily_box_v1／unavailable）、`box_state`（in_box／breakout／below_box／no_box）、`box_top_pct`／`box_bottom_pct`（箱頂／箱底距現價帶號%）、`box_width_pct`、`box_position_pct`（現價在箱內相對位置，可 >100）、`box_days`、`desc_trendline_pct`（下降趨勢線距現價帶號%）、`breakout_trigger_pct`（觸發價距現價帶號%，正值還差多少、負值已突破）。既有 DB 自動補欄，舊列為 NULL。
+- 定義：只用已收盤日線（與日線結構層共用同一份抓取與 as_of 切面，零新增請求），至少 60 根。箱體為最近一根之前最長 20~90 天區間，須同時滿足收盤區間寬度 <=45%、log 收盤斜率絕對值 <=0.3%/天、箱體中軸 <= 前高 75%（底部）；箱頂／箱底取 high 第 90／low 第 10 百分位。無合格箱體時以最近 20 天照算距離、state=no_box，不宣稱箱體成立。下降線由最高 fractal 波段高點連其後最近較低波段高點外推；觸發價取箱頂與趨勢線近者。資料不足 source=unavailable、其餘 NULL 不猜。
+- `BOTTOM_BOX_ENABLED=0` 停用（欄位存 NULL／unavailable，其餘行為不變；與 DAILY_STRUCTURE_ENABLED 獨立，任一開啟即抓日線）。
+- 只記錄：不進評分、不改強訊號門檻、不改進場／止損／TP、不新增推播。累積樣本後再評估底部箱體狀態與觸發距離的預測力，未評估前不當進場依據。限制：箱體門檻未經樣本驗證，寬於 45% 的山寨底部會記成 no_box。測試 571 題全過（原 556＋新增 15）。
+
 ## 2026-12-31 更新（ADX＋布林寬度百分位影子記錄）
 
 - 使用者批准把 Gate 文章缺口分析剩下的兩項加進影子記錄：新增 `trend_volatility.py`，每筆訊號（寫入 `signal_features`）與可操作計畫 A/B 級（寫入 `actionable_plans`）新增 4 欄：`adx_15m`、`adx_1h`（ADX(14) 0~100）、`bbw_pct_15m`（布林帶寬 (上-下)/中軌%，Bollinger(20,2) 母體標準差）、`bbw_percentile_15m`（當前帶寬在過去最多 200 個帶寬值中的百分位，擠壓接近 0）。既有 DB 自動補欄，舊列為 NULL。

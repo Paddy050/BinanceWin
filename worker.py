@@ -22,6 +22,13 @@ from daily_structure import daily_structure_from_bars
 # 記錄，只隨訊號與計畫記錄，不進評分/門檻/推播。
 # 見 trend_volatility.py。ADX_BBW_ENABLED=0 停用（欄位存 NULL）。
 from trend_volatility import trend_volatility_from_bars
+# 底部箱體分形（2027-01-02）：大週期底部箱體＋下降趨勢線＋
+# 突破觸發距離影子記錄，只隨訊號與計畫記錄，不進評分/門檻/
+# 推播。見 bottom_box.py。BOTTOM_BOX_ENABLED=0 停用。
+from bottom_box import bottom_box_from_bars
+BOTTOM_BOX_ENABLED = os.getenv(
+    'BOTTOM_BOX_ENABLED', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
 ADX_BBW_ENABLED = os.getenv(
     'ADX_BBW_ENABLED', '1').strip().lower() not in (
         '0', 'false', 'no', 'off')
@@ -413,7 +420,7 @@ def fetch_daily_bars(venue, symbol):
     candles() 已過濾未收盤根（OKX confirm 旗標＋close_ms<now），
     不會用到未收盤日線。失敗不進快取，下一筆訊號再重試。
     """
-    if not DAILY_STRUCTURE_ENABLED:
+    if not DAILY_STRUCTURE_ENABLED and not BOTTOM_BOX_ENABLED:
         return []
     day = datetime.now(timezone.utc).date().isoformat()
     key = (venue, symbol, day)
@@ -982,7 +989,8 @@ def _actionable_plan_loop():
                     fetch_daily_bars=_actionable_fetch_daily,
                     fetch_hourly_bars=(_actionable_fetch_hourly
                                        if ADX_BBW_ENABLED else None),
-                    record_trend_volatility=ADX_BBW_ENABLED)
+                    record_trend_volatility=ADX_BBW_ENABLED,
+                    record_bottom_box=BOTTOM_BOX_ENABLED)
         except Exception:
             LOG.exception('actionable plan cycle failed; will retry')
         time.sleep(max(30, ACTIONABLE_INTERVAL_MIN * 60
@@ -1495,15 +1503,30 @@ def scan_once():
             # （當日快取），五欄附到每列隨 log_signal 記錄；
             # 只記錄，不進 v2 門檻/評分/推播。失敗存 NULL。
             if rows:
+                _daily_bars = None
                 try:
+                    _daily_bars = fetch_daily_bars(venue, symbol)
                     _daily = daily_structure_from_bars(
-                        fetch_daily_bars(venue, symbol),
+                        _daily_bars,
                         current_price=rows[0].get('price'),
                         as_of_ms=int(d.iloc[-1].close_ms))
                     for r in rows:
                         r.update(_daily)
                 except Exception:
                     LOG.warning('daily structure failed %s', symbol)
+                # 底部箱體分形（2027-01-02）：同一份已收盤日線、
+                # 同一切面，九欄附到每列隨 log_signal 記錄；
+                # 只記錄，不進 v2 門檻/評分/推播。失敗存 NULL。
+                if BOTTOM_BOX_ENABLED and _daily_bars is not None:
+                    try:
+                        _box = bottom_box_from_bars(
+                            _daily_bars,
+                            current_price=rows[0].get('price'),
+                            as_of_ms=int(d.iloc[-1].close_ms))
+                        for r in rows:
+                            r.update(_box)
+                    except Exception:
+                        LOG.warning('bottom box failed %s', symbol)
             # v2 主設定：既有強訊號再過五道門檻，未過關降級為觀察
             # （仍記錄、進 digest，不發即時強訊號）。必須在 watch_rows
             # 與 ranked 判定之前套用，降級原因會進 digest 的「未通過」。

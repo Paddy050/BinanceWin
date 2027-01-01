@@ -41,6 +41,9 @@ from daily_structure import (DAILY_STRUCTURE_COLUMNS,
                              daily_structure_from_bars)
 from trend_volatility import (TREND_VOLATILITY_COLUMNS,
                               trend_volatility_from_bars)
+# 底部箱體分形（2027-01-02）：底部箱體/下降線/觸發距離，
+# 只記錄進 actionable_plans，不進評分/分級/推播內容。
+from bottom_box import BOTTOM_BOX_COLUMNS, bottom_box_from_bars
 
 CANDLE_MS = 15 * 60 * 1000
 
@@ -195,14 +198,23 @@ CREATE TABLE IF NOT EXISTS actionable_plans (
     adx_15m REAL,
     adx_1h REAL,
     bbw_pct_15m REAL,
-    bbw_percentile_15m REAL
+    bbw_percentile_15m REAL,
+    bottom_box_source TEXT,
+    box_state TEXT,
+    box_top_pct REAL,
+    box_bottom_pct REAL,
+    box_width_pct REAL,
+    box_position_pct REAL,
+    box_days INTEGER,
+    desc_trendline_pct REAL,
+    breakout_trigger_pct REAL
 )
 """
 _PLANS_NEW_COLUMNS = (
     ('reason_code', 'TEXT'), ('live_price', 'REAL'),
     ('deviation_pct', 'REAL'), ('trigger_ts', 'INTEGER'),
 ) + SHADOW_FEATURE_COLUMNS + DAILY_STRUCTURE_COLUMNS \
-    + TREND_VOLATILITY_COLUMNS
+    + TREND_VOLATILITY_COLUMNS + BOTTOM_BOX_COLUMNS
 
 
 def init_actionable_plan(conn):
@@ -688,7 +700,8 @@ def a_cooldown_ok(conn, symbol, now_ms):
 def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
                     paper_open=None, logger=None, fetch_price=None,
                     fetch_daily_bars=None, fetch_hourly_bars=None,
-                    record_trend_volatility=True):
+                    record_trend_volatility=True,
+                    record_bottom_box=True):
     """處理待確認池：抓 15m K 線→確認判定→共振評分→分級。
 
     fetch_bars(inst_id) 回傳已收盤 15m K 線 dict 列表。
@@ -809,15 +822,30 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
         # （as_of_ms=confirm_ts，防未來函數），阻力/支撐距離
         # 以計畫進場價為基準；只記錄，不影響分級與推播。
         if fetch_daily_bars is not None:
+            _daily_bars = None
             try:
+                _daily_bars = fetch_daily_bars(inst_id) or []
                 plan.update(daily_structure_from_bars(
-                    fetch_daily_bars(inst_id) or [],
+                    _daily_bars,
                     current_price=entry,
                     as_of_ms=int(result['confirm_ts'])))
             except Exception:
                 if logger:
                     logger.warning(
                         'actionable daily structure failed %s', symbol)
+            # 底部箱體分形（2027-01-02）：同一份已收盤日線、
+            # 同一切面（as_of_ms=confirm_ts），觸發距離以計畫
+            # 進場價為基準；只記錄，不影響分級與推播。
+            if record_bottom_box and _daily_bars is not None:
+                try:
+                    plan.update(bottom_box_from_bars(
+                        _daily_bars,
+                        current_price=entry,
+                        as_of_ms=int(result['confirm_ts'])))
+                except Exception:
+                    if logger:
+                        logger.warning(
+                            'actionable bottom box failed %s', symbol)
         plan.update({'grade': grade, 'score': score,
                      'channels': channels, 'inst_id': inst_id,
                      'confirm_ts': result['confirm_ts'],
@@ -870,8 +898,11 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
             'liq_proxy_below_share,'
             'daily_macd_state,daily_macd_hist_pct,'
             'daily_resistance_pct,daily_support_pct,daily_trend,'
-            'adx_15m,adx_1h,bbw_pct_15m,bbw_percentile_15m) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'adx_15m,adx_1h,bbw_pct_15m,bbw_percentile_15m,'
+            'bottom_box_source,box_state,box_top_pct,'
+            'box_bottom_pct,box_width_pct,box_position_pct,'
+            'box_days,desc_trendline_pct,breakout_trigger_pct) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (symbol, inst_id, direction, grade, score,
              ','.join(channels), plan['entry'],
              plan['entry_zone_low'], plan['entry_zone_high'],
@@ -895,7 +926,16 @@ def process_pending(conn, fetch_bars, notify_plan=None, now_ms=None,
              plan.get('daily_trend'),
              plan.get('adx_15m'), plan.get('adx_1h'),
              plan.get('bbw_pct_15m'),
-             plan.get('bbw_percentile_15m')))
+             plan.get('bbw_percentile_15m'),
+             plan.get('bottom_box_source') or 'unavailable',
+             plan.get('box_state'),
+             plan.get('box_top_pct'),
+             plan.get('box_bottom_pct'),
+             plan.get('box_width_pct'),
+             plan.get('box_position_pct'),
+             plan.get('box_days'),
+             plan.get('desc_trendline_pct'),
+             plan.get('breakout_trigger_pct')))
         plan_id = cur.lastrowid
         plan['id'] = plan_id
         conn.execute(
@@ -971,7 +1011,8 @@ def _default_paper_open(conn, plan, pending):
 def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
                          now_ms=None, logger=None, fetch_price=None,
                          fetch_daily_bars=None, fetch_hourly_bars=None,
-                         record_trend_volatility=True):
+                         record_trend_volatility=True,
+                         record_bottom_box=True):
     """一輪：攝取觸發→處理待確認。回傳 summary。"""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
@@ -983,7 +1024,8 @@ def run_actionable_cycle(conn, fetch_bars, notify_plan=None,
                               fetch_daily_bars=fetch_daily_bars,
                               fetch_hourly_bars=fetch_hourly_bars,
                               record_trend_volatility=
-                              record_trend_volatility)
+                              record_trend_volatility,
+                              record_bottom_box=record_bottom_box)
     summary['ingested'] = ingested
     if logger and (ingested or summary['confirmed_a']
                    or summary['confirmed_b'] or summary['expired']
